@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@warehoused/contracts':
-        specifier: https://github.com/warehoused/warehoused-contracts/releases/download/v0.1.0/contracts.tgz
-        version: https://github.com/warehoused/warehoused-contracts/releases/download/v0.1.0/contracts.tgz
+        specifier: https://github.com/warehoused/warehoused-contracts/releases/download/v0.2.0/contracts.tgz
+        version: https://github.com/warehoused/warehoused-contracts/releases/download/v0.2.0/contracts.tgz
       ws:
         specifier: ^8.23.4
         version: 8.23.4
@@ -484,9 +484,9 @@ packages:
   '@vitest/spy@5.1.2':
     resolution: {integrity: sha512-PQl0/3+p9GaY71+MHywN6oyHfLhVDD5kcbm7oNRldA2F0ExMU3S8RQdnpteJ9gFAdK5P6KCgE6LqCpUgy57KzA==}
 
-  '@warehoused/contracts@https://github.com/warehoused/warehoused-contracts/releases/download/v0.1.0/contracts.tgz':
-    resolution: {tarball: https://github.com/warehoused/warehoused-contracts/releases/download/v0.1.0/contracts.tgz}
-    version: 0.1.0
+  '@warehoused/contracts@https://github.com/warehoused/warehoused-contracts/releases/download/v0.2.0/contracts.tgz':
+    resolution: {tarball: https://github.com/warehoused/warehoused-contracts/releases/download/v0.2.0/contracts.tgz}
+    version: 0.2.0
 
   acorn-jsx@5.3.2:
     resolution: {integrity: sha512-rq9s+JNhf0IChjtDXxllJ7g41oZk5SlXtp0LHwyA5cejwn7vKmKp4pPri6YEePv2PU65sAsegbXtIinmDFDXgQ==}
@@ -1364,7 +1364,7 @@ snapshots:
 
   '@vitest/spy@5.1.2': {}
 
-  '@warehoused/contracts@https://github.com/warehoused/warehoused-contracts/releases/download/v0.1.0/contracts.tgz':
+  '@warehoused/contracts@https://github.com/warehoused/warehoused-contracts/releases/download/v0.2.0/contracts.tgz':
     dependencies:
       zod: 4.6.7
 

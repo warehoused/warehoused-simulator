@@ -3,9 +3,9 @@ import { dockId, siteLayout, TRUCK, YARD, type DeviceBootstrap, type DeviceComma
 import { World } from '../src/world.js';
 
 const truck = (id: string): TruckDto => ({ id, carrier: 'Test', driver: 'A', plate: 'B', status: 'off_site', siteId: null, shipmentId: null, version: 1 });
-const forklift = (id: string, slot: number): ForkliftDto => ({ id, siteId: 'WH-01', model: 'M', operator: 'O', slot, status: 'idle', taskId: null, dockId: null, movesToday: 0, version: 1 });
+const forklift = (id: string, slot: number): ForkliftDto => ({ id, siteId: 'WH-01', kind: 'forklift', model: 'M', operator: 'O', slot, status: 'idle', taskId: null, dockId: null, movesToday: 0, version: 1 });
 const state = (over: Partial<DeviceBootstrap> = {}): DeviceBootstrap => ({
-  contractVersion: '0.1.0', clock: '2026-01-01T08:00:00.000Z', speed: 1, paused: false, lastCommandId: 0, telemetrySeq: 0,
+  contractVersion: '0.2.0', clock: '2026-01-01T08:00:00.000Z', speed: 1, paused: false, lastCommandId: 0, telemetrySeq: 0,
   trucks: [truck('TRK-1')], forklifts: [forklift('FL-1', 0)], visits: [], tasks: [], shipments: [], positions: [], ...over,
 });
 let commandId = 0;
@@ -24,6 +24,7 @@ describe('truck', () => {
     const w = new World(state(), 3);
     until(w, 'order.received');
     send(w, { type: 'order.accepted', truckId: 'TRK-1', shipmentId: 'S', originSiteId: 'WH-01', destSiteId: null, pallets: 4 });
+    send(w, { type: 'truck.collect', truckId: 'TRK-1', siteId: 'WH-01' });
     until(w, 'gate.arrived');
     const dock = dockId('WH-01', index);
     send(w, { type: 'truck.dock', truckId: 'TRK-1', siteId: 'WH-01', dockId: dock });
@@ -41,6 +42,7 @@ describe('truck', () => {
       const w = new World(state(), 3);
       until(w, 'order.received');
       send(w, { type: 'order.accepted', truckId: 'TRK-1', shipmentId: 'S', originSiteId: 'WH-04', destSiteId: null, pallets: 4 });
+      send(w, { type: 'truck.collect', truckId: 'TRK-1', siteId: 'WH-04' });
       until(w, 'gate.arrived');
       send(w, { type: 'truck.dock', truckId: 'TRK-1', siteId: 'WH-04', dockId: 'WH-04-D4' });
       for (let t = 0; t < seconds; t += 0.1) w.step(0.1);
@@ -65,7 +67,7 @@ describe('truck', () => {
 });
 
 describe('forklift', () => {
-  const task = (over = {}) => ({ id: 'T', siteId: 'WH-01', kind: 'load' as const, status: 'assigned' as const, forkliftId: 'FL-1', palletId: 'P', shipmentId: 'S', truckId: 'TRK-1', dockId: 'WH-01-D1', from: { type: 'door' as const, dockId: 'WH-01-D1' }, to: { type: 'dock' as const, dockId: 'WH-01-D1' }, look: 'carton', version: 1, ...over });
+  const task = (over = {}) => ({ id: 'T', siteId: 'WH-01', kind: 'load' as const, status: 'assigned' as const, forkliftId: 'FL-1', palletId: 'P', shipmentId: 'S', truckId: 'TRK-1', dockId: 'WH-01-D1', from: { type: 'place' as const, placeId: 'WH-01-L1-05' }, to: { type: 'dock' as const, dockId: 'WH-01-D1' }, look: 'carton', units: 100, priority: 0, version: 1, ...over });
   it('carries a pallet, scans it, then parks', () => {
     const w = new World(state(), 3), f = w.forklifts.get('FL-1')!, home = { ...f.pose };
     send(w, { type: 'forklift.task', forkliftId: 'FL-1', task: task() });
@@ -88,6 +90,39 @@ describe('forklift', () => {
     w.handleReply([ask], { results: [{ id: ask.id, status: 'accepted' }], commands: [] });
     until(w, 'forklift.charged', 200);
     expect(f.battery).toBeGreaterThan(90);
+  });
+});
+
+describe('inside the building', () => {
+  const reach = (id: string, slot: number): ForkliftDto => ({ ...forklift(id, slot), kind: 'reach' });
+  const spot = (placeId: string) => ({ type: 'place' as const, placeId });
+  const job = (forkliftId: string, kind: 'putaway' | 'pick' | 'check', from: string, to: string) => ({ type: 'forklift.task' as const, forkliftId, task: { id: `T-${forkliftId}`, siteId: 'WH-01', kind, status: 'assigned' as const, forkliftId, palletId: 'P', shipmentId: null, truckId: null, dockId: null, from: spot(from), to: spot(to), look: 'carton', units: 100, priority: 0, version: 1 } });
+  it('lifts a pallet into its position and stays inside the walls', () => {
+    const w = new World(state({ forklifts: [reach('RT-1', 0)] }), 3), f = w.forklifts.get('RT-1')!, site = siteLayout('WH-01');
+    send(w, job('RT-1', 'putaway', 'WH-01-L2-03', 'WH-01-C05-4'));
+    let top = 0, side = 0, droppedAt = 0;
+    for (let t = 0; t < 90 && f.task; t += 0.1) {
+      const had = f.carrying;
+      w.step(0.1);
+      top = Math.max(top, f.lift); side = Math.max(side, Math.abs(f.reach));
+      if (had && !f.carrying) droppedAt = f.lift;
+      expect(Math.abs(f.pose.x - site.center.x)).toBeLessThan(site.building.width / 2);
+      expect(f.pose.z - site.center.z).toBeLessThan(YARD.dockWallZ);
+    }
+    expect(f.task).toBeNull();
+    expect(droppedAt).toBeCloseTo(0.2 + 3 * 2.3, 1);
+    expect([top, side, f.lift, f.reach].map((n) => Math.round(n * 10) / 10)).toEqual([7.1, 2.6, 0, 0]);
+  });
+  it('lets one vehicle at a time into an aisle', () => {
+    const w = new World(state({ forklifts: [reach('RT-1', 0), reach('RT-2', 1), reach('RT-3', 2)] }), 3), all = [...w.forklifts.values()], z = siteLayout('WH-01').center.z;
+    all.forEach((f, i) => send(w, job(f.id, 'pick', `WH-01-C0${i * 2 + 1}-2`, `WH-01-L1-0${i + 1}`)));
+    for (let t = 0; t < 200; t += 0.1) { w.step(0.1); expect(all.filter((f) => f.pose.z - z < -21.5).length).toBeLessThanOrEqual(1); }
+    expect(all.every((f) => !f.task)).toBe(true);
+  });
+  it('counts a pallet where it stands', () => {
+    const w = new World(state({ forklifts: [{ ...forklift('CK-1', 0), kind: 'checker' }] }), 3);
+    send(w, job('CK-1', 'check', 'WH-01-L3-02', 'WH-01-L3-02'));
+    expect(until(w, 'pallet.checked', 60)).toMatchObject({ taskId: 'T-CK-1' });
   });
 });
 

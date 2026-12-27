@@ -1,19 +1,34 @@
 import {
-  dockX, parkingPose, parseDockId, siteLayout, toWorld, toWorldPose, YARD,
-  type DeviceEventInput, type Pose, type SiteLayout, type Spot, type TaskDto, type Vec2,
+  aisleX, checkerPose, dockX, INSIDE, parkingPose, parseDockId, parsePlace, placePoint, RACK, rackGrid, reachPose, siteLayout, toWorld, toWorldPose, YARD,
+  type DeviceEventInput, type EquipmentKind, type Pose, type SiteLayout, type Spot, type TaskDto, type Vec2,
 } from '@warehoused/contracts';
 import { distance, turn } from './path.js';
+import type { Random } from './random.js';
 
-const SPEED = 3.6, REVERSE = 2.4, TURN = 3.2, APRON_Z = -2.5;
-const INSIDE_Z = -14, TRUCK_TAIL_Z = 1.4;
+const SPEED: Record<EquipmentKind, number> = { forklift: 4.4, reach: 5.4, checker: 2.4 };
+const REVERSE = 3.4, TURN = 3.6, LIFT = 2.4, REACH = 2.6;
+const APRON_Z = -2.5, TRUCK_TAIL_Z = 1.4;
+/** From the middle of a truck to the middle of the pallet on its forks. */
+const FORKS = 2.05;
 const DRAIN = 0.075, CHARGE = 1.1;
+/** How often a delivery differs from what was announced. */
+const MISSING = 0.008, DAMAGED = 0.02, SHORT = 0.03, OVER = 0.012;
 
-type Step = { kind: 'move'; to: Vec2; reverse: boolean } | { kind: 'face'; h: number } | { kind: 'wait'; seconds: number } | { kind: 'do'; run: () => void };
+type Step =
+  | { kind: 'move'; to: Vec2; reverse: boolean } | { kind: 'face'; h: number } | { kind: 'wait'; seconds: number } | { kind: 'do'; run: () => void }
+  | { kind: 'lift'; to: number } | { kind: 'reach'; to: number } | { kind: 'enter'; aisle: string } | { kind: 'left' };
 
+/** Which vehicle is in which aisle. Aisles are too narrow for two. */
+export type AisleLocks = Map<string, string>;
+
+/** A yard forklift, an aisle truck or a goods-in clerk. All plan in the site's local frame. */
 export class Forklift {
   pose: Pose;
   battery: number;
   speed = 0;
+  /** Fork height, and sideways reach towards the vehicle's own right. */
+  lift = 0;
+  reach = 0;
   task: TaskDto | null = null;
   carrying: string | null = null;
   state: 'free' | 'working' | 'asking' | 'charging' | 'fault' = 'free';
@@ -21,63 +36,115 @@ export class Forklift {
   private steps: Step[] = [];
   private fault = 0;
   private readonly site: SiteLayout;
+  private readonly homeLocal: Pose;
   private readonly home: Pose;
   /** Two forklifts share a dock; each keeps to its own side of the door. */
   private readonly side: number;
 
-  constructor(readonly id: string, readonly siteId: string, readonly slot: number, battery: number, private readonly emit: (e: DeviceEventInput) => void) {
+  constructor(
+    readonly id: string, readonly siteId: string, readonly slot: number, battery: number, private readonly emit: (e: DeviceEventInput) => void,
+    readonly kind: EquipmentKind = 'forklift', private readonly rand: Random = () => 0.5, private readonly locks: AisleLocks = new Map(),
+  ) {
     this.site = siteLayout(siteId);
-    this.home = toWorldPose(this.site, parkingPose(this.site, slot));
+    this.homeLocal = kind === 'forklift' ? parkingPose(this.site, slot) : kind === 'reach' ? reachPose(this.site, slot) : checkerPose(this.site);
+    this.home = toWorldPose(this.site, this.homeLocal);
     this.pose = { ...this.home };
-    this.battery = battery;
+    this.battery = kind === 'checker' ? 100 : battery;
     this.side = slot % 2 ? 1.05 : -1.05;
   }
   private set(state: Forklift['state']) { this.state = state; this.inState = 0; }
 
-  private spot(spot: Spot): { at: Vec2; before: Vec2; h: number } {
-    const flip = this.site.flipped ? Math.PI : 0;
-    if (spot.type === 'slot') {
-      const s = YARD.palletSlots[spot.slot]!;
-      return { at: toWorld(this.site, { x: s.x - 2, z: s.z }), before: toWorld(this.site, { x: s.x - 5.5, z: s.z }), h: Math.PI / 2 + flip };
-    }
-    const x = dockX(this.site, parseDockId(spot.dockId).index) + this.side;
-    const inside = spot.type === 'door';
-    return { at: toWorld(this.site, { x, z: inside ? INSIDE_Z : TRUCK_TAIL_Z }), before: toWorld(this.site, { x, z: APRON_Z }), h: (inside ? Math.PI : 0) + flip };
+  // ---------------------------------------------------------- planning
+  /** After a restart: a vehicle already standing in an aisle has it to itself. */
+  claimAisle() {
+    if (this.kind !== 'reach' || this.local.z > RACK.frontZ + 0.5) return;
+    const aisle = rackGrid(this.site).aisles.sort((a, b) => Math.abs(aisleX(this.site, a) - this.local.x) - Math.abs(aisleX(this.site, b) - this.local.x))[0]!;
+    this.locks.set(`${this.siteId}-${aisle}`, this.id);
   }
-  /** Drives along the strip between the doors and the trucks, never through either. */
-  private travel(from: Vec2, to: Vec2): Step[] {
-    const z = toWorld(this.site, { x: 0, z: APRON_Z }).z;
-    return [{ x: from.x, z }, { x: to.x, z }, to].map((p) => ({ kind: 'move' as const, to: p, reverse: false }));
+  private get local(): Vec2 {
+    const f = this.site.flipped ? -1 : 1;
+    return { x: (this.pose.x - this.site.center.x) * f, z: (this.pose.z - this.site.center.z) * f };
+  }
+  private go(x: number, z: number, reverse = false): Step { return { kind: 'move', to: toWorld(this.site, { x, z }), reverse }; }
+  private face(h: number): Step { return { kind: 'face', h: h + (this.site.flipped ? Math.PI : 0) }; }
+  private do(run: () => void): Step { return { kind: 'do', run }; }
+
+  /** From wherever the vehicle stands to the place all its trips start from. */
+  private leave(from: Vec2): Step[] {
+    if (this.kind === 'forklift') {
+      const inside = from.z < YARD.dockWallZ && Math.abs(from.x) < this.site.building.width / 2;
+      if (!inside) return from.z > 0 && from.z < 5 && Math.abs(from.x) < this.site.building.width / 2 ? [this.go(from.x, APRON_Z, true)] : [this.go(from.x, APRON_Z)];
+      const door = this.nearestDoor(from.x);
+      return [this.go(from.x, INSIDE.frontZ, true), this.go(door, INSIDE.frontZ, true), this.go(door, APRON_Z, true)];
+    }
+    if (this.kind === 'checker') return [this.go(from.x, -10.4)];
+    const facingDocks = Math.cos(this.pose.h - (this.site.flipped ? Math.PI : 0)) > 0;
+    // Interrupted work can leave the forks out, or the truck in the mouth of an aisle it still holds.
+    const inAisle = from.z < RACK.frontZ + 0.5;
+    return [{ kind: 'reach', to: 0 }, { kind: 'lift', to: 0 }, this.go(from.x, INSIDE.crossZ, inAisle ? !facingDocks : facingDocks), { kind: 'left' }];
+  }
+  private nearestDoor(x: number) {
+    const doors = Array.from({ length: this.site.docks }, (_, i) => dockX(this.site, i));
+    return doors.sort((a, b) => Math.abs(a - x) - Math.abs(b - x))[0]! + this.side;
+  }
+  /** To a spot and back out again, with `act` in between. Starts and ends on the vehicle's main path. */
+  private visit(spot: Spot, act: Step[]): { steps: Step[]; back: Step[]; end: Vec2 } {
+    if (spot.type === 'dock') {
+      const x = dockX(this.site, parseDockId(spot.dockId).index) + this.side;
+      return { steps: [this.go(x, APRON_Z), this.face(0), this.go(x, TRUCK_TAIL_Z), ...act], back: [this.go(x, APRON_Z, true)], end: { x, z: APRON_Z } };
+    }
+    const place = parsePlace(spot.placeId), p = placePoint(this.site, place);
+    if (this.kind === 'reach') {
+      if (place.kind === 'rack') {
+        const x = aisleX(this.site, place.aisle), out = Math.sign(p.x - x) * -(RACK.aisleWidth + RACK.depth) / 2;
+        return {
+          steps: [this.go(x, INSIDE.crossZ), { kind: 'enter', aisle: `${this.siteId}-${place.aisle}` }, this.face(Math.PI), this.go(x, p.z + FORKS), { kind: 'lift', to: p.y }, { kind: 'reach', to: out }, ...act, { kind: 'reach', to: 0 }, { kind: 'lift', to: 0 }],
+          back: [this.go(x, INSIDE.crossZ, true), { kind: 'left' }], end: { x, z: INSIDE.crossZ },
+        };
+      }
+      return { steps: [this.go(p.x, INSIDE.crossZ), this.face(0), this.go(p.x, p.z - FORKS), ...act], back: [this.go(p.x, INSIDE.crossZ, true)], end: { x: p.x, z: INSIDE.crossZ } };
+    }
+    if (place.kind === 'lane') {
+      const door = dockX(this.site, place.dock) + this.side;
+      return {
+        steps: [this.go(door, APRON_Z), this.go(door, INSIDE.frontZ), this.go(p.x, INSIDE.frontZ), this.face(Math.PI), this.go(p.x, p.z + FORKS), ...act],
+        back: [this.go(p.x, INSIDE.frontZ, true), this.go(door, INSIDE.frontZ, true), this.go(door, APRON_Z, true)], end: { x: door, z: APRON_Z },
+      };
+    }
+    return { steps: [this.go(p.x - 5.5, APRON_Z), this.go(p.x - 5.5, p.z), this.face(Math.PI / 2), this.go(p.x - FORKS, p.z), ...act], back: [this.go(p.x - 5.5, p.z, true), this.go(p.x - 5.5, APRON_Z)], end: { x: p.x - 5.5, z: APRON_Z } };
   }
 
   assign(task: TaskDto) {
-    const from = this.spot(task.from), to = this.spot(task.to);
     this.task = task;
     this.carrying = null;
     this.set('working');
-    // Back away from wherever the last pallet went down before turning.
-    this.steps = [
-      ...this.backOut(), ...this.travel(this.pose, from.before),
-      { kind: 'face', h: from.h }, { kind: 'move', to: from.at, reverse: false }, { kind: 'wait', seconds: 1 },
-      { kind: 'do', run: () => { this.carrying = task.look; } }, { kind: 'wait', seconds: 0.5 },
-      { kind: 'move', to: from.before, reverse: true }, ...this.travel(from.before, to.before),
-      { kind: 'face', h: to.h }, { kind: 'move', to: to.at, reverse: false }, { kind: 'wait', seconds: 0.9 },
-      { kind: 'do', run: () => {
-        this.carrying = null;
+    const finish = (run: () => void) => this.do(() => { this.carrying = null; this.task = null; this.set('free'); run(); });
+    const ids = { taskId: task.id, forkliftId: this.id };
+    if (task.kind === 'check') {
+      const p = placePoint(this.site, parsePlace((task.from as { placeId: string }).placeId)), x = p.x + 1.2;
+      this.steps = [...this.leave(this.local), this.go(x, -10.4), this.go(x, p.z), this.face(-Math.PI / 2), { kind: 'wait', seconds: 4 }, finish(() => {
+        const r = this.rand(), some = 1 + Math.floor(this.rand() * Math.max(1, task.units * 0.08));
+        const units = r < SHORT ? Math.max(0, task.units - some) : r < SHORT + OVER ? task.units + some : task.units;
+        this.emit({ type: 'pallet.checked', ...ids, units, damaged: this.rand() < DAMAGED });
+      })];
+      return;
+    }
+    const load = this.visit(task.from, [{ kind: 'wait', seconds: 0.5 }, this.do(() => {
+      if (task.kind === 'unload' && this.rand() < MISSING) {
+        // Nothing there: say so and take the next job.
+        this.steps = [];
         this.task = null;
         this.set('free');
-        this.emit({ type: 'pallet.scanned', taskId: task.id, forkliftId: this.id });
-      } },
-    ];
-  }
-  private backOut(): Step[] {
-    const f = this.site.flipped ? -1 : 1;
-    const local = { x: (this.pose.x - this.site.center.x) * f, z: (this.pose.z - this.site.center.z) * f };
-    const nearDoor = Math.abs(local.x) < this.site.building.width / 2 && (local.z < -4 || local.z > 0) && local.z < 5;
-    return nearDoor ? [{ kind: 'move', to: toWorld(this.site, { x: local.x, z: APRON_Z }), reverse: true }] : [];
+        this.emit({ type: 'pallet.missing', ...ids });
+      } else this.carrying = task.look;
+    }), { kind: 'wait', seconds: 0.3 }]);
+    const drop = this.visit(task.to!, [{ kind: 'wait', seconds: 0.5 }, this.do(() => { this.carrying = null; })]);
+    // The scan happens when the forks are clear, so the next job never starts with them in a rack.
+    this.steps = [...this.leave(this.local), ...load.steps, ...load.back, ...drop.steps, finish(() => this.emit({ type: 'pallet.scanned', ...ids }))];
   }
   private park() {
-    this.steps = [...this.backOut(), ...this.travel(this.pose, this.home), { kind: 'face', h: this.home.h }];
+    const h = this.homeLocal, line = this.kind === 'forklift' ? APRON_Z : this.kind === 'reach' ? INSIDE.crossZ : -10.4;
+    this.steps = [...this.leave(this.local), this.go(h.x, line), ...(this.kind === 'reach' ? [this.face(h.h)] : []), this.go(h.x, h.z, this.kind === 'reach'), this.face(h.h)];
   }
   /** Drops the current task. The pallet is handed to someone else. */
   cancel() { this.task = null; this.carrying = null; this.steps = []; this.set('free'); }
@@ -85,6 +152,7 @@ export class Forklift {
   charge() { this.set('charging'); if (distance(this.pose, this.home) > 0.5) this.park(); }
   answer(accepted: boolean) { if (this.state === 'asking') { if (accepted) this.charge(); else this.set('free'); } }
 
+  // ---------------------------------------------------------- motion
   step(dt: number) {
     this.inState += dt;
     if (this.state === 'fault') {
@@ -92,7 +160,7 @@ export class Forklift {
       if ((this.fault -= dt) <= 0) { this.set('free'); this.emit({ type: 'forklift.repaired', forkliftId: this.id }); }
       return;
     }
-    if (this.speed > 0) this.battery = Math.max(2, this.battery - DRAIN * dt);
+    if (this.speed > 0 && this.kind !== 'checker') this.battery = Math.max(2, this.battery - DRAIN * dt);
     const home = distance(this.pose, this.home) < 0.5;
     if (this.state === 'free' && this.inState > 1.5 && !this.steps.length && !home) this.park();
     if (this.state === 'free' && this.inState > 1 && this.battery < 24) {
@@ -105,17 +173,29 @@ export class Forklift {
     }
     this.advance(dt);
   }
+  private toward(value: number, target: number, rate: number, dt: number) { return value + Math.sign(target - value) * Math.min(Math.abs(target - value), rate * dt); }
   private advance(dt: number) {
     const step = this.steps[0];
-    if (!step) { this.speed = 0; return; }
-    if (step.kind === 'do') { this.steps.shift(); step.run(); return; }
-    if (step.kind === 'wait') { this.speed = 0; if ((step.seconds -= dt) <= 0) this.steps.shift(); return; }
-    if (step.kind === 'face') { this.speed = 0; if (this.rotate(step.h, dt) < 0.03) this.steps.shift(); return; }
+    if (step?.kind !== 'move') this.speed = 0;
+    if (!step) return;
+    const next = () => { this.steps.shift(); };
+    if (step.kind === 'do') { next(); step.run(); return; }
+    if (step.kind === 'wait') { if ((step.seconds -= dt) <= 0) next(); return; }
+    if (step.kind === 'face') { if (this.rotate(step.h, dt) < 0.03) next(); return; }
+    if (step.kind === 'lift') { this.lift = this.toward(this.lift, step.to, LIFT, dt); if (this.lift === step.to) next(); return; }
+    if (step.kind === 'reach') { this.reach = this.toward(this.reach, step.to, REACH, dt); if (this.reach === step.to) next(); return; }
+    if (step.kind === 'enter') {
+      const holder = this.locks.get(step.aisle);
+      if (holder && holder !== this.id) return;
+      this.locks.set(step.aisle, this.id);
+      return next();
+    }
+    if (step.kind === 'left') { for (const [aisle, id] of this.locks) if (id === this.id) this.locks.delete(aisle); return next(); }
     const d = distance(this.pose, step.to);
-    if (d < 0.12) { this.pose.x = step.to.x; this.pose.z = step.to.z; this.steps.shift(); return; }
+    if (d < 0.12) { this.pose.x = step.to.x; this.pose.z = step.to.z; return next(); }
     const h = Math.atan2(step.to.x - this.pose.x, step.to.z - this.pose.z) + (step.reverse ? Math.PI : 0);
     if (this.rotate(h, dt) > 0.25) { this.speed = 0; return; }
-    const max = step.reverse ? REVERSE : SPEED;
+    const max = step.reverse ? REVERSE : SPEED[this.kind];
     this.speed = Math.min(max, this.speed + 4 * dt, Math.max(0.8, d * 2));
     const go = Math.min(d, this.speed * dt);
     this.pose.x += ((step.to.x - this.pose.x) / d) * go;

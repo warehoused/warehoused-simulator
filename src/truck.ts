@@ -7,7 +7,7 @@ import type { Random } from './random.js';
 
 const ROAD_SPEED = 11, YARD_SPEED = 5, REVERSE_SPEED = 2.4, ACCEL = 2.6;
 /** Motion seconds a pallet takes, until this truck has shown its own pace. */
-const SECONDS_PER_PALLET = 16;
+const SECONDS_PER_PALLET = 12;
 
 interface Leg { path: Path; reverse: boolean; max: number; done?: () => void; mark?: { at: number; run: () => void } }
 export interface Order { shipmentId: string; originSiteId: string | null; destSiteId: string | null; pallets: number }
@@ -50,12 +50,15 @@ export class Truck {
   accept(order: Order) {
     this.order = order;
     this.set('preparing');
+    // At our own sites the goods are picked first; the truck is called when they are ready.
+    if (order.originSiteId) return;
     this.wait(4 + this.rand() * 10, () => {
       this.emit({ type: 'shipment.picked', shipmentId: order.shipmentId });
-      if (!order.originSiteId) this.emit({ type: 'shipment.collected', shipmentId: order.shipmentId });
-      this.driveIn(order.originSiteId ?? order.destSiteId!);
+      this.emit({ type: 'shipment.collected', shipmentId: order.shipmentId });
+      this.driveIn(order.destSiteId!);
     });
   }
+  collect(siteId: string) { if (this.phase === 'preparing') this.driveIn(siteId); }
   driveIn(siteId: string, from: Edge | { siteId: string } = this.edge()) {
     this.emit({ type: 'truck.inbound', truckId: this.id, siteId });
     const path = new Path(routeToGate(from, siteId));

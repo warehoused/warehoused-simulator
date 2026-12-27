@@ -3,7 +3,7 @@ import {
   CLOCK_SCALE, dockedPose, parseDockId, PalletLook, SITE_LAYOUTS, siteLayout, stagePose, YARD,
   type DeviceBootstrap, type DeviceCommand, type DeviceEvent, type DeviceEventInput, type DeviceEventReply, type Position, type Route,
 } from '@warehoused/contracts';
-import { Forklift } from './forklift.js';
+import { Forklift, type AisleLocks } from './forklift.js';
 import { seeded, type Random } from './random.js';
 import { Truck } from './truck.js';
 
@@ -22,6 +22,7 @@ export class World {
   private events: DeviceEvent[] = [];
   private readonly applied = new Set<number>();
   private readonly rand: Random;
+  private readonly locks: AisleLocks = new Map();
   /** Loads minus unloads per site, to keep stock level over time. */
   private readonly outflow = new Map<string, number>();
 
@@ -35,8 +36,8 @@ export class World {
 
     for (const f of state.forklifts) {
       const at = positions.get(f.id);
-      const forklift = new Forklift(f.id, f.siteId, f.slot, at?.b ?? 45 + this.rand() * 55, this.emit);
-      if (at) forklift.pose = { x: at.x, z: at.z, h: at.h };
+      const forklift = new Forklift(f.id, f.siteId, f.slot, at?.b ?? 45 + this.rand() * 55, this.emit, f.kind, this.rand, this.locks);
+      if (at) { forklift.pose = { x: at.x, z: at.z, h: at.h }; forklift.claimAisle(); }
       const task = state.tasks.find((t) => t.forkliftId === f.id && t.status === 'assigned');
       if (task) forklift.assign(task);
       else if (f.status === 'charging') forklift.charge();
@@ -102,6 +103,7 @@ export class World {
       if (!truck) return;
       if (c.type === 'order.accepted') truck.accept({ shipmentId: c.shipmentId, originSiteId: c.originSiteId, destSiteId: c.destSiteId, pallets: c.pallets });
       else if (c.type === 'order.rejected') truck.rest(20);
+      else if (c.type === 'truck.collect') truck.collect(c.siteId);
       else if (c.type === 'truck.stage') truck.stage(c.siteId, c.slot);
       else if (c.type === 'truck.dock') { truck.dock(c.siteId, c.dockId); this.docks.set(c.truckId, c.dockId); }
       else if (c.type === 'truck.depart') truck.depart(c.siteId, this.docks.get(c.truckId) ?? this.nearestDock(truck, c.siteId), c.nextSiteId);
@@ -126,7 +128,7 @@ export class World {
       const ok = r.status !== 'rejected';
       if (event.type === 'forklift.charging') this.forklifts.get(event.forkliftId)?.answer(ok);
       else if (event.type === 'order.received') { if (!ok) this.trucks.get(event.truckId)?.rest(20); }
-      else if (event.type === 'pallet.scanned' && ok) this.countPallet(event.taskId);
+      else if ((event.type === 'pallet.scanned' || event.type === 'pallet.missing') && ok) this.countPallet(event.taskId);
       else if (!ok && event.type !== 'dock.departed' && event.type !== 'forklift.repaired') this.resync = `${event.type} was refused: ${r.reason}`;
     }
     for (const c of reply.commands) {
@@ -140,8 +142,8 @@ export class World {
     if (!t) return;
     this.tasks.delete(taskId);
     const truck = t.truckId && this.trucks.get(t.truckId);
-    if (truck) truck.handled++;
-    if (t.kind !== 'move') this.outflow.set(t.siteId, (this.outflow.get(t.siteId) ?? 0) + (t.kind === 'load' ? 1 : -1));
+    if (truck && (t.kind === 'load' || t.kind === 'unload')) truck.handled++;
+    if (t.kind === 'load' || t.kind === 'unload') this.outflow.set(t.siteId, (this.outflow.get(t.siteId) ?? 0) + (t.kind === 'load' ? 1 : -1));
   }
 
   // ---------------------------------------------------------- time
@@ -163,7 +165,7 @@ export class World {
     }
     for (const f of this.forklifts.values()) {
       const look = PalletLook.safeParse(f.carrying);
-      positions.push({ id: f.id, kind: 'forklift', x: r2(f.pose.x), z: r2(f.pose.z), h: r2(f.pose.h), v: r2(f.speed * 3.6), b: r2(f.battery), ...(look.success && { c: look.data }) });
+      positions.push({ id: f.id, kind: f.kind, x: r2(f.pose.x), z: r2(f.pose.z), h: r2(f.pose.h), v: r2(f.speed * 3.6), ...(f.kind !== 'checker' && { b: r2(f.battery) }), ...(f.kind === 'reach' && { y: r2(f.lift), r: r2(f.reach) }), ...(look.success && { c: look.data }) });
     }
     return { clock: new Date(this.clock).toISOString(), positions, routes };
   }
