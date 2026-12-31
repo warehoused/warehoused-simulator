@@ -3,11 +3,24 @@ import {
   CLOCK_SCALE, dockedPose, parseDockId, PalletLook, SITE_LAYOUTS, siteLayout, stagePose, YARD,
   type DeviceBootstrap, type DeviceCommand, type DeviceEvent, type DeviceEventInput, type DeviceEventReply, type Position, type Route,
 } from '@warehoused/contracts';
-import { Forklift, type AisleLocks } from './forklift.js';
+import { Forklift, type AisleLocks, type Reality } from './forklift.js';
 import { seeded, type Random } from './random.js';
 import { Truck } from './truck.js';
 
 const CUSTOMERS = ['Alder & Finch', 'Brightwell Foods', 'Corvid Outdoor', 'Dunmore Retail', 'Elmgate Home', 'Fenwick Medical', 'Garrow Tools', 'Hallam Books'];
+/** Share of pallets whose records are slightly wrong, badly wrong, or about nothing at all. */
+const SLIPS = { small: 0.03, large: 0.006, gone: 0.0015 };
+/** The same pallet and records always give the same number, so a second count confirms the first and a restart forgets nothing. */
+export function slip(palletId: string, units: number): number {
+  let h = 2166136261;
+  for (const c of `${palletId}:${units}`) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+  h = Math.imul(h ^ (h >>> 15), 2246822507);
+  const r = ((h ^ (h >>> 13)) >>> 0) / 4294967296;
+  if (r < SLIPS.gone) return 0;
+  if (r < SLIPS.gone + SLIPS.large) return Math.floor(units * 0.6);
+  if (r < SLIPS.gone + SLIPS.large + SLIPS.small) return Math.max(1, units - Math.max(1, Math.floor(units * 0.015)));
+  return units;
+}
 const CITIES = ['Bristol', 'Leeds', 'Norwich', 'Cardiff', 'Exeter', 'York', 'Dundee', 'Lincoln'];
 
 /** The physical yard: vehicles, their motion, and what they report. Knows nothing about networking. */
@@ -23,6 +36,11 @@ export class World {
   private readonly applied = new Set<number>();
   private readonly rand: Random;
   private readonly locks: AisleLocks = new Map();
+  /** Last command fetched on request, see `catchUp`. */
+  cursor = 0;
+  /** Pallets a demo incident has taken cases from. */
+  private readonly disturbed = new Map<string, number>();
+  private readonly reality: Reality = (palletId, units) => this.disturbed.get(palletId) ?? slip(palletId, units);
   /** Loads minus unloads per site, to keep stock level over time. */
   private readonly outflow = new Map<string, number>();
 
@@ -31,12 +49,13 @@ export class World {
     this.clock = Date.parse(state.clock);
     this.speed = state.speed;
     this.paused = state.paused;
+    this.cursor = state.lastCommandId;
     for (let i = Math.max(0, state.lastCommandId - 2000); i <= state.lastCommandId; i++) this.applied.add(i);
     const positions = new Map(state.positions.map((p) => [p.id, p]));
 
     for (const f of state.forklifts) {
       const at = positions.get(f.id);
-      const forklift = new Forklift(f.id, f.siteId, f.slot, at?.b ?? 45 + this.rand() * 55, this.emit, f.kind, this.rand, this.locks);
+      const forklift = new Forklift(f.id, f.siteId, f.slot, at?.b ?? 45 + this.rand() * 55, this.emit, f.kind, this.rand, this.locks, this.reality);
       if (at) { forklift.pose = { x: at.x, z: at.z, h: at.h }; forklift.claimAisle(); }
       const task = state.tasks.find((t) => t.forkliftId === f.id && t.status === 'assigned');
       if (task) forklift.assign(task);
@@ -97,6 +116,7 @@ export class World {
     if (this.applied.size > 6000) for (const id of this.applied) { this.applied.delete(id); if (this.applied.size <= 4000) break; }
     const c = command.body;
     if (c.type === 'demo.speed') { this.speed = c.speed; this.paused = c.paused; return; }
+    if (c.type === 'demo.disturb') { this.disturbed.set(c.palletId, c.units); return; }
     if (c.type === 'demo.reset') { this.resync = 'demo data was reset'; return; }
     if ('truckId' in c) {
       const truck = this.trucks.get(c.truckId);
@@ -111,7 +131,7 @@ export class World {
       return;
     }
     const forklift = this.forklifts.get(c.forkliftId);
-    if (c.type === 'forklift.task') forklift?.assign(c.task);
+    if (c.type === 'forklift.task') { this.tasks.set(c.task.id, { truckId: c.task.truckId, siteId: c.task.siteId, kind: c.task.kind }); forklift?.assign(c.task); }
     else if (c.type === 'forklift.cancel') { if (forklift?.task?.id === c.taskId) forklift.cancel(); }
     else forklift?.breakDown(c.seconds);
   }
@@ -131,10 +151,7 @@ export class World {
       else if ((event.type === 'pallet.scanned' || event.type === 'pallet.missing') && ok) this.countPallet(event.taskId);
       else if (!ok && event.type !== 'dock.departed' && event.type !== 'forklift.repaired') this.resync = `${event.type} was refused: ${r.reason}`;
     }
-    for (const c of reply.commands) {
-      if (c.body.type === 'forklift.task') this.tasks.set(c.body.task.id, { truckId: c.body.task.truckId, siteId: c.body.task.siteId, kind: c.body.task.kind });
-      this.apply(c);
-    }
+    for (const c of reply.commands) this.apply(c);
   }
   private readonly tasks = new Map<string, { truckId: string | null; siteId: string; kind: string }>();
   private countPallet(taskId: string) {
@@ -165,7 +182,7 @@ export class World {
     }
     for (const f of this.forklifts.values()) {
       const look = PalletLook.safeParse(f.carrying);
-      positions.push({ id: f.id, kind: f.kind, x: r2(f.pose.x), z: r2(f.pose.z), h: r2(f.pose.h), v: r2(f.speed * 3.6), ...(f.kind !== 'checker' && { b: r2(f.battery) }), ...(f.kind === 'reach' && { y: r2(f.lift), r: r2(f.reach) }), ...(look.success && { c: look.data }) });
+      positions.push({ id: f.id, kind: f.kind, x: r2(f.pose.x), z: r2(f.pose.z), h: r2(f.pose.h), v: r2(f.speed * 3.6), ...(f.kind !== 'checker' && { b: r2(f.battery) }), ...(f.kind === 'reach' && { y: r2(f.lift), r: r2(f.reach) }), ...(f.kind === 'picker' && { y: r2(f.lift) }), ...(look.success && { c: look.data }) });
     }
     return { clock: new Date(this.clock).toISOString(), positions, routes };
   }

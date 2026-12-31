@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CONTRACT_VERSION, type DeviceEvent } from '@warehoused/contracts';
 import { DeviceClient } from './client.js';
-import { DT, fastForward } from './lockstep.js';
+import { catchUp, DT, fastForward } from './lockstep.js';
 import { World } from './world.js';
 
 const base = process.env.API_URL ?? 'http://127.0.0.1:4000';
@@ -35,7 +35,7 @@ async function connect(): Promise<World> {
 
 let world = await connect();
 let running = true;
-const stopListening = client.listen((c) => world.apply(c), () => { world.resync = 'socket was reconnected'; });
+const stopListening = client.listen((c) => world.apply(c), () => { catchUp(world, client).catch(() => { world.resync = 'missed commands'; }); }, () => { world.resync = 'socket was reconnected'; });
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => { running = false; stopListening(); });
 
 /** One batch at a time, resent until the API has it. Event ids make a resend harmless. */

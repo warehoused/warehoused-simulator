@@ -3,7 +3,7 @@
  * Usage: API_URL=… CREDENTIALS_FILE=… HOURS=10 pnpm soak
  */
 import { readFileSync } from 'node:fs';
-import { CLOCK_SCALE, type MovementDto, type StockLineDto } from '@warehoused/contracts';
+import { CLOCK_SCALE, type CountDto, type InteriorDto, type MovementDto, type PalletDto, type StockLineDto } from '@warehoused/contracts';
 import { DeviceClient } from './client.js';
 import { fastForward } from './lockstep.js';
 import { World } from './world.js';
@@ -16,22 +16,30 @@ const credentials = JSON.parse(readFileSync(process.env.CREDENTIALS_FILE ?? '../
 const viewer = credentials.users.find((u) => u.role === 'viewer')!;
 /** Signed in once; the soak outlasts no session. */
 let session: string | undefined;
-const read = async <T>(path: string) => {
+const read = async <T>(path: string): Promise<T> => {
   const res = await fetch(`${base}/api/v1/${path}`, { headers: { cookie: session! } });
+  // The final checks ask for a lot at once, so they follow the API's pace.
+  if (res.status === 429) { await new Promise((r) => setTimeout(r, 5000)); return read(path); }
   if (!res.ok) throw new Error(`${path}: ${res.status}`);
   return await res.json() as T;
 };
-const signIn = async () => {
-  const login = await fetch(`${base}/api/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json', origin }, body: JSON.stringify({ email: viewer.email, password: viewer.password }) });
+const enter = async (user: { email: string; password: string }) => {
+  const login = await fetch(`${base}/api/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json', origin }, body: JSON.stringify({ email: user.email, password: user.password }) });
   if (!login.ok) throw new Error(`Login failed: ${login.status}`);
-  session = login.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+  return login.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+};
+const signIn = async () => { session = await enter(viewer); };
+/** Something goes wrong every simulated hour, at each site in turn, so that every repair path is used. */
+const INCIDENTS = ['pallet_damaged', 'lot_expired', 'bin_miscounted'];
+let manager: { cookie: string; until: number } | undefined;
+const goWrong = async (n: number) => {
+  if (!manager || Date.now() > manager.until) manager = { cookie: await enter(credentials.users.find((u) => u.role === 'manager')!), until: Date.now() + 5 * 6e4 };
+  for (const [i, kind] of INCIDENTS.entries()) {
+    const res = await fetch(`${base}/api/v1/demo/incident`, { method: 'POST', headers: { 'content-type': 'application/json', origin, cookie: manager.cookie, 'idempotency-key': crypto.randomUUID() }, body: JSON.stringify({ kind, siteId: SITES[(n + i) % SITES.length] }) });
+    if (!res.ok) problems.push(`Incident ${kind} failed: ${res.status} ${await res.text()}`);
+  }
 };
 const stock = async () => new Map((await read<StockLineDto[]>('inventory')).map((l) => [`${l.siteId} ${l.skuId}`, { siteId: l.siteId, pallets: l.pallets, units: l.units }]));
-const perSite = (lines: Awaited<ReturnType<typeof stock>>) => {
-  const total = new Map<string, number>();
-  for (const l of lines.values()) total.set(l.siteId, (total.get(l.siteId) ?? 0) + l.pallets);
-  return total;
-};
 const SITES = ['WH-01', 'WH-02', 'WH-03', 'WH-04', 'WH-05'];
 const latest = async (siteId: string) => (await read<MovementDto[]>(`movements?siteId=${siteId}`))[0]?.id ?? 0;
 
@@ -40,7 +48,6 @@ const world = new World(await client.bootstrap(), 7);
 await signIn();
 const before = await stock(), marks = new Map<string, number>();
 for (const s of SITES) marks.set(s, await latest(s));
-const net = new Map<string, number>();
 const problems: string[] = [];
 const work = new Map<string, number>();
 let scans = 0, orders = 0, worstWait = 0, events = 0;
@@ -56,21 +63,24 @@ world.handleReply = (sent, reply) => {
     if (e.type === 'dock.departed' && dockedAt.has(e.truckId)) stays.push((Date.parse(e.at) - dockedAt.get(e.truckId)!) / 1000 / CLOCK_SCALE);
     if (r.status === 'rejected' && e.type !== 'forklift.charging') problems.push(`${e.type} refused: ${r.reason}`);
     if (e.type === 'order.received' && r.status === 'accepted') orders++;
+    if ((e.type === 'pallet.counted') && r.status === 'accepted') work.set('count', (work.get('count') ?? 0) + 1);
     if (e.type === 'pallet.scanned' && r.status === 'accepted') {
       scans++;
       const t = sites.get(e.taskId);
-      if (t && ['load', 'unload', 'quarantine'].includes(t.kind)) net.set(t.siteId, (net.get(t.siteId) ?? 0) + (t.kind === 'unload' ? 1 : -1));
       if (t) work.set(t.kind, (work.get(t.kind) ?? 0) + 1);
     }
   }
-  for (const c of reply.commands) if (c.body.type === 'forklift.task') sites.set(c.body.task.id, c.body.task);
   original(sent, reply);
 };
 for (const f of (await client.bootstrap()).tasks) sites.set(f.id, f);
 
+const carryOut = world.apply.bind(world);
+world.apply = (c) => { if (c.body.type === 'forklift.task') sites.set(c.body.task.id, c.body.task); carryOut(c); };
+
 const started = Date.now();
-let nextCheck = 60;
+let nextCheck = 60, nextIncident = 120, incidents = 0;
 await fastForward(world, client, (hours * 3600) / CLOCK_SCALE, async (t) => {
+  if (t >= nextIncident) { nextIncident += 3600 / CLOCK_SCALE; await goWrong(incidents++); }
   if (t < nextCheck) return;
   nextCheck += 60;
   for (const truck of world.trucks.values()) {
@@ -90,25 +100,42 @@ const after = await stock();
 // Opening stock plus every recorded movement has to be the closing stock, per product.
 const ledger = new Map([...before].map(([k, l]) => [k, { pallets: l.pallets, units: l.units }]));
 let movements = 0;
+const history: MovementDto[] = [];
 for (const s of SITES) {
   for (let cursor = 0, more = true; more;) {
     const page = await read<MovementDto[]>(`movements?siteId=${s}${cursor ? `&before=${cursor}` : ''}`);
     const fresh = page.filter((m) => m.id > marks.get(s)!);
     for (const m of fresh) { const l = ledger.get(`${s} ${m.skuId}`) ?? { pallets: 0, units: 0 }; ledger.set(`${s} ${m.skuId}`, { pallets: l.pallets + m.palletDelta, units: l.units + m.unitDelta }); }
     movements += fresh.length;
+    history.push(...fresh);
     more = page.length > 0 && fresh.length === page.length;
     cursor = page.at(-1)?.id ?? 0;
   }
 }
 for (const [k, l] of after) { const e = ledger.get(k); if (e?.pallets !== l.pallets || e.units !== l.units) problems.push(`${k}: movements add up to ${e?.pallets} pallets and ${e?.units} units, stock says ${l.pallets} and ${l.units}`); }
-for (const [site, count] of perSite(before)) {
-  const expected = count + (net.get(site) ?? 0);
-  const holds = perSite(after).get(site);
-  if (holds !== expected) problems.push(`${site} should hold ${expected} pallets but holds ${holds}`);
+// Goods taken out of stock may only ship after someone released them, and nothing ships past its date.
+const blocked = new Set<string>(), shipped: MovementDto[] = [];
+for (const m of [...history].sort((x, y) => x.id - y.id)) {
+  if (m.kind === 'block' || m.kind === 'quarantine') blocked.add(m.palletId);
+  if (m.kind === 'release') blocked.delete(m.palletId);
+  if (m.kind === 'ship') { shipped.push(m); if (blocked.has(m.palletId)) problems.push(`${m.palletId} was shipped while it was blocked`); }
 }
+const perishable = new Set((await read<InteriorDto>('sites/WH-01/interior')).skus.filter((s) => s.shelfDays !== null).map((s) => s.id)), dated = shipped.filter((m) => perishable.has(m.skuId));
+for (let i = 0; i < dated.length; i += 10) await Promise.all(dated.slice(i, i + 10).map(async (m) => {
+  const p = await read<PalletDto>(`pallets/${m.palletId}`);
+  if (p.expiresAt && p.expiresAt <= m.at) problems.push(`${p.id} was shipped after it expired`);
+}));
+for (const s of SITES) {
+  const { places } = await read<InteriorDto>(`sites/${s}/interior`), standing = places.filter((p) => p.status === 'occupied').map((p) => p.palletId);
+  if (new Set(standing).size !== standing.length) problems.push(`${s}: a pallet stands in two places`);
+}
+const held = (await Promise.all(SITES.map((s) => read<InteriorDto>(`sites/${s}/interior`)))).map((x) => x.places.filter((p) => p.id.includes('-Q') && p.status !== 'free').length);
+const counts = (await Promise.all(SITES.map((s) => read<CountDto[]>(`counts?siteId=${s}`)))).flat();
+for (const c of counts) if (['counting', 'recount'].includes(c.status) && world.clock - Date.parse(c.openedAt) > 6 * 36e5) problems.push(`${c.id} has been open for hours`);
+const outcomes = Object.fromEntries([...new Set(counts.map((c) => c.outcome ?? c.status))].map((o) => [o, counts.filter((c) => (c.outcome ?? c.status) === o).length]));
 const took = (Date.now() - started) / 1000;
 console.log(JSON.stringify({
-  hours, orders, events, palletsMoved: scans, movements, work: Object.fromEntries(work), truckVisits: stays.length, averageDockSeconds: Math.round(stays.reduce((a, b) => a + b, 0) / Math.max(1, stays.length)),
+  hours, orders, events, palletsMoved: scans, movements, work: Object.fromEntries(work), kinds: Object.fromEntries([...new Set(history.map((m) => m.kind))].map((k) => [k, history.filter((m) => m.kind === k).length])), expiryChecked: dated.length, latestCounts: outcomes, inQuarantine: held, truckVisits: stays.length, averageDockSeconds: Math.round(stays.reduce((a, b) => a + b, 0) / Math.max(1, stays.length)),
   timesFasterThanMotion: Math.round(((hours * 3600) / CLOCK_SCALE / took) * 10) / 10, longestPhaseSeconds: Math.round(worstWait), tookSeconds: Math.round(took), problems: [...new Set(problems)].slice(0, 20),
 }, null, 2));
 process.exit(problems.length ? 1 : 0);

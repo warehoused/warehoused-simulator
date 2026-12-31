@@ -28,12 +28,14 @@ export class DeviceClient {
   async telemetry(batch: Omit<TelemetryBatch, 'seq'>) { await this.call('POST', 'telemetry', { seq: ++this.seq, ...batch }); }
   async events(events: DeviceEvent[]) { return DeviceEventReply.parse(await this.call('POST', 'events', { events })); }
 
-  /** Commands caused by operators rather than by our own events. Reconnects until stopped. */
-  listen(onCommand: (c: DeviceCommand) => void, onReconnect: () => void) {
+  async commands(after: number) { return DeviceCommand.array().parse(await this.call('GET', `commands?after=${after}`)); }
+
+  /** Commands caused by operators or by the API's own timer, rather than by our events. Reconnects until stopped. */
+  listen(onCommand: (c: DeviceCommand) => void, onOpen: () => void, onReconnect: () => void) {
     let stopped = false, socket: WebSocket, opened = false;
     const open = () => {
       socket = new WebSocket(`${this.base.replace(/^http/, 'ws')}/device/ws`, { headers: { authorization: `Bearer ${this.key}` } });
-      socket.on('open', () => { if (opened) onReconnect(); opened = true; });
+      socket.on('open', () => { if (opened) onReconnect(); else onOpen(); opened = true; });
       socket.on('message', (raw) => { const c = DeviceCommand.safeParse(JSON.parse(String(raw))); if (c.success) onCommand(c.data); });
       socket.on('error', () => undefined);
       socket.on('close', () => { if (!stopped) setTimeout(open, 1500); });

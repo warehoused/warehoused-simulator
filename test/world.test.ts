@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { dockId, siteLayout, TRUCK, YARD, type DeviceBootstrap, type DeviceCommandBody, type ForkliftDto, type TruckDto } from '@warehoused/contracts';
-import { World } from '../src/world.js';
+import { slip, World } from '../src/world.js';
 
 const truck = (id: string): TruckDto => ({ id, carrier: 'Test', driver: 'A', plate: 'B', status: 'off_site', siteId: null, shipmentId: null, version: 1 });
 const forklift = (id: string, slot: number): ForkliftDto => ({ id, siteId: 'WH-01', kind: 'forklift', model: 'M', operator: 'O', slot, status: 'idle', taskId: null, dockId: null, movesToday: 0, version: 1 });
 const state = (over: Partial<DeviceBootstrap> = {}): DeviceBootstrap => ({
-  contractVersion: '0.2.0', clock: '2026-01-01T08:00:00.000Z', speed: 1, paused: false, lastCommandId: 0, telemetrySeq: 0,
+  contractVersion: '0.3.0', clock: '2026-01-01T08:00:00.000Z', speed: 1, paused: false, lastCommandId: 0, telemetrySeq: 0,
   trucks: [truck('TRK-1')], forklifts: [forklift('FL-1', 0)], visits: [], tasks: [], shipments: [], positions: [], ...over,
 });
 let commandId = 0;
@@ -67,7 +67,7 @@ describe('truck', () => {
 });
 
 describe('forklift', () => {
-  const task = (over = {}) => ({ id: 'T', siteId: 'WH-01', kind: 'load' as const, status: 'assigned' as const, forkliftId: 'FL-1', palletId: 'P', shipmentId: 'S', truckId: 'TRK-1', dockId: 'WH-01-D1', from: { type: 'place' as const, placeId: 'WH-01-L1-05' }, to: { type: 'dock' as const, dockId: 'WH-01-D1' }, look: 'carton', units: 100, priority: 0, version: 1, ...over });
+  const task = (over = {}) => ({ id: 'T', siteId: 'WH-01', kind: 'load' as const, status: 'assigned' as const, forkliftId: 'FL-1', palletId: 'P', shipmentId: 'S', truckId: 'TRK-1', dockId: 'WH-01-D1', from: { type: 'place' as const, placeId: 'WH-01-L1-05' }, to: { type: 'dock' as const, dockId: 'WH-01-D1' }, look: 'carton', units: 100, stops: null, priority: 0, version: 1, ...over });
   it('carries a pallet, scans it, then parks', () => {
     const w = new World(state(), 3), f = w.forklifts.get('FL-1')!, home = { ...f.pose };
     send(w, { type: 'forklift.task', forkliftId: 'FL-1', task: task() });
@@ -96,7 +96,7 @@ describe('forklift', () => {
 describe('inside the building', () => {
   const reach = (id: string, slot: number): ForkliftDto => ({ ...forklift(id, slot), kind: 'reach' });
   const spot = (placeId: string) => ({ type: 'place' as const, placeId });
-  const job = (forkliftId: string, kind: 'putaway' | 'pick' | 'check', from: string, to: string) => ({ type: 'forklift.task' as const, forkliftId, task: { id: `T-${forkliftId}`, siteId: 'WH-01', kind, status: 'assigned' as const, forkliftId, palletId: 'P', shipmentId: null, truckId: null, dockId: null, from: spot(from), to: spot(to), look: 'carton', units: 100, priority: 0, version: 1 } });
+  const job = (forkliftId: string, kind: 'putaway' | 'pick' | 'check' | 'count' | 'case', from: string, to: string) => ({ type: 'forklift.task' as const, forkliftId, task: { id: `T-${forkliftId}`, siteId: 'WH-01', kind, status: 'assigned' as const, forkliftId, palletId: 'P', shipmentId: null, truckId: null, dockId: null, from: spot(from), to: spot(to), look: 'carton', units: 100, stops: null, priority: 0, version: 1 } });
   it('lifts a pallet into its position and stays inside the walls', () => {
     const w = new World(state({ forklifts: [reach('RT-1', 0)] }), 3), f = w.forklifts.get('RT-1')!, site = siteLayout('WH-01');
     send(w, job('RT-1', 'putaway', 'WH-01-L2-03', 'WH-01-C05-4'));
@@ -119,6 +119,25 @@ describe('inside the building', () => {
     for (let t = 0; t < 200; t += 0.1) { w.step(0.1); expect(all.filter((f) => f.pose.z - z < -21.5).length).toBeLessThanOrEqual(1); }
     expect(all.every((f) => !f.task)).toBe(true);
   });
+  const picker = (id: string, slot: number): ForkliftDto => ({ ...forklift(id, slot), kind: 'picker' });
+  it('rises to a position to count it, and reports what is really there', () => {
+    const w = new World(state({ trucks: [], forklifts: [picker('PK-1', 0)] }), 3), f = w.forklifts.get('PK-1')!;
+    send(w, { type: 'demo.disturb', palletId: 'P', units: 77 });
+    send(w, job('PK-1', 'count', 'WH-01-C05-3', 'WH-01-C05-3'));
+    let top = 0;
+    for (let t = 0; t < 120; t += 0.1) { w.step(0.1); top = Math.max(top, f.lift); const e = w.takeEvents()[0]; if (e) { expect(e).toMatchObject({ type: 'pallet.counted', units: 77 }); break; } }
+    expect(top).toBeCloseTo(4.6, 1);
+    expect([f.lift, f.task]).toEqual([0, null]);
+  });
+  it('picks cases from several faces, holding one aisle at a time', () => {
+    const w = new World(state({ trucks: [], forklifts: [picker('PK-1', 0)] }), 3), f = w.forklifts.get('PK-1')!, order = job('PK-1', 'case', 'WH-01-B01-1', 'WH-01-L1-04'), visited = new Set<string>();
+    const stops = ['WH-01-B01-1', 'WH-01-B04-1', 'WH-01-G02-1'].map((placeId) => ({ placeId, palletId: placeId, skuId: 'S', units: 10 })), locks = (w as unknown as { locks: Map<string, string> }).locks;
+    send(w, { ...order, task: { ...order.task, stops } });
+    for (let t = 0; t < 200 && f.task; t += 0.1) { w.step(0.1); expect(locks.size).toBeLessThanOrEqual(1); locks.forEach((_, aisle) => visited.add(aisle)); }
+    expect(f.task).toBeNull();
+    expect([...visited]).toEqual(['WH-01-B', 'WH-01-G']);
+    expect(w.takeEvents().map((e) => e.type)).toEqual(['pallet.scanned']);
+  });
   it('counts a pallet where it stands', () => {
     const w = new World(state({ forklifts: [{ ...forklift('CK-1', 0), kind: 'checker' }] }), 3);
     send(w, job('CK-1', 'check', 'WH-01-L3-02', 'WH-01-L3-02'));
@@ -132,4 +151,12 @@ it('ignores a command it has already carried out', () => {
   w.apply({ id: 9002, body: { type: 'demo.speed', speed: 10, paused: false } });
   w.apply({ id: 9001, body: { type: 'demo.speed', speed: 4, paused: false } });
   expect(w.speed).toBe(10);
+});
+
+it('gives a pallet the same mistake every time, and mostly none', () => {
+  const pallets = Array.from({ length: 5000 }, (_, i) => `PAL-${10000 + i}`), wrong = pallets.filter((p) => slip(p, 100) !== 100);
+  expect(wrong.length / pallets.length).toBeGreaterThan(0.025);
+  expect(wrong.length / pallets.length).toBeLessThan(0.055);
+  for (const p of wrong) expect(slip(p, 100)).toBe(slip(p, 100));
+  expect(wrong.some((p) => slip(p, 100) === 0)).toBe(true);
 });
