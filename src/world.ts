@@ -24,6 +24,8 @@ export function slip(palletId: string, units: number): number {
 const SUPPLIERS = ['Bramley Mills', 'Coldharbour Dairy', 'Delmar Imports', 'Eastfield Farms', 'Foxley Drinks', 'Greenacre Foods'];
 /** How much of a full pallet's stock leaves with a mixed one. */
 const MIXED_SHARE = 0.35;
+/** Outbound orders being picked in one hall. More would only make each of them wait longer. */
+const MAX_PICKING = 3;
 const CITIES = ['Bristol', 'Leeds', 'Norwich', 'Cardiff', 'Exeter', 'York', 'Dundee', 'Lincoln'];
 
 /** The physical yard: vehicles, their motion, and what they report. Knows nothing about networking. */
@@ -103,16 +105,20 @@ export class World {
   private readonly halls = new Map<string, string>();
   /** Stands in for the order feed of an ERP. */
   private readonly order = (truck: Truck) => {
-    // The hall with the fewest trucks per dock gets the next order.
-    const work = new Map<string, number>();
-    for (const t of this.trucks.values()) if (t.order) { const key = `${t.order.originSiteId ?? t.order.destSiteId}${this.halls.get(t.id)}`; work.set(key, (work.get(key) ?? 0) + 1); }
-    const places = SITE_LAYOUTS.flatMap((s) => s.halls.map((h) => ({ siteId: s.id, hall: h.code, rank: (work.get(s.id + h.code) ?? 0) / h.docks + this.rand() * 0.6 }))).sort((a, b) => a.rank - b.rank);
-    const { siteId, hall } = places[0]!, pick = <T>(list: T[]) => list[Math.floor(this.rand() * list.length)]!;
-    const city = pick(CITIES), out = this.outflow.get(siteId + hall) ?? 0, arriving = out > 8 || (out > -8 && this.rand() < 0.4), minutes = 45 + this.rand() * 45;
+    // The hall with the fewest trucks per dock gets the next order, and none gets more than its people can handle.
+    const work = new Map<string, { trucks: number; picking: number }>(), at = (key: string) => work.get(key) ?? { trucks: 0, picking: 0 };
+    for (const t of this.trucks.values()) if (t.order && t.phase !== 'transit') { const key = `${t.order.originSiteId ?? t.order.destSiteId}${this.halls.get(t.id)}`, w = at(key); work.set(key, { trucks: w.trucks + 1, picking: w.picking + (t.phase === 'preparing' ? 1 : 0) }); }
+    const places = SITE_LAYOUTS.flatMap((s) => s.halls.map((h) => {
+      const key = s.id + h.code, { trucks, picking } = at(key), out = this.outflow.get(key) ?? 0;
+      return { siteId: s.id, hall: h.code, out, rank: trucks / h.docks + this.rand() * 0.6, open: trucks <= h.docks, ship: picking < MAX_PICKING && out <= 8, receive: out > -8 };
+    })).filter((p) => p.open && (p.ship || p.receive)).sort((a, b) => a.rank - b.rank);
+    if (!places.length) { truck.rest(10 + this.rand() * 10); return; }
+    const { siteId, hall, ship, receive } = places[0]!, pick = <T>(list: T[]) => list[Math.floor(this.rand() * list.length)]!;
+    const city = pick(CITIES), arriving = !ship || (receive && this.rand() < 0.4), minutes = 45 + this.rand() * 45;
     this.halls.set(truck.id, hall);
     this.emit({
       type: 'order.received', truckId: truck.id, hall, carrier: truck.carrier, customer: pick(arriving ? SUPPLIERS : CUSTOMERS), originSiteId: arriving ? null : siteId, destSiteId: arriving ? siteId : null,
-      origin: arriving ? city : siteId, destination: arriving ? siteId : city, pallets: 4 + Math.floor(this.rand() * 5), dueAt: new Date(this.clock + minutes * 6e4).toISOString(),
+      origin: arriving ? city : siteId, destination: arriving ? siteId : city, pallets: 3 + Math.floor(this.rand() * 5), dueAt: new Date(this.clock + minutes * 6e4).toISOString(),
     });
   };
 

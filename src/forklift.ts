@@ -1,4 +1,4 @@
-import { homePose, parsePlace, siteLayout, toWorldPose, type DeviceEventInput, type EquipmentKind, type Hall, type Pose, type SiteLayout, type Spot, type TaskDto } from '@warehoused/contracts';
+import { homePose, parsePlace, RACK, siteLayout, toWorldPose, YARD, type DeviceEventInput, type EquipmentKind, type Hall, type Pose, type SiteLayout, type Spot, type TaskDto } from '@warehoused/contracts';
 import { distance } from './path.js';
 import { later, meet, near, rehearse, TICK, type Frame, type Step, type Trip } from './plan.js';
 import { Route } from './route.js';
@@ -16,6 +16,8 @@ const DELAYS = [0, 0.5, 1, 2, 3, 4.5, 6, 8, 11, 15, 20];
 const FIRST = 12;
 /** Seconds without a free trip before a vehicle gets out of the way to its park, and before it drives regardless, if everyone stands still. */
 const STEP_ASIDE = 5, FORCE = 8;
+/** Seconds after which people on foot make way. */
+const POLITE = 1.5;
 
 /** What really stands on a pallet the records say holds `units`. */
 export type Reality = (palletId: string, units: number) => number;
@@ -172,7 +174,7 @@ export class Forklift {
     }
     if (this.speed > 0 && !this.onFoot) this.battery = Math.max(2, this.battery - DRAIN * dt);
     const home = distance(this.pose, this.home) < 0.5;
-    if (this.kind === 'supervisor') { if (this.inState > 25 && !this.steps.length) this.stroll(); }
+    if (this.kind === 'supervisor') { if (this.inState > 60 && !this.steps.length) this.stroll(); }
     else if (this.state === 'free' && this.inState > 0.6 && !this.steps.length && !home) this.park();
     if (this.state === 'free' && this.inState > 1 && this.battery < 24) {
       this.set('asking');
@@ -217,7 +219,8 @@ export class Forklift {
       if (mode !== 'force' && this.stuck < FIRST * 2.5 && this.others.some((o) => o !== this && o.wanted && o.stuck > FIRST && o.stuck > this.stuck && !o.wanted.blockers.includes(this) && near(planned.frames, o.wanted.frames) && meet(me, { kind: o.kind, frames: o.wanted.frames }))) continue;
       for (const delay of mode === 'now' ? [0] : DELAYS) {
         const trip = later(planned, delay);
-        if (traffic.some((t, i) => !(mode === 'force' && !close[i]!.trip) && meet({ kind: this.kind, frames: trip.frames }, t))) continue;
+        // Squeezing past a standing vehicle is the last resort. Past a person it is never allowed.
+        if (traffic.some((t, i) => !(mode === 'force' && !close[i]!.trip && close[i]!.onFoot === this.onFoot) && meet({ kind: this.kind, frames: trip.frames }, t))) continue;
         this.trip = trip;
         this.end = end;
         this.wanted = null;
@@ -225,6 +228,28 @@ export class Forklift {
         this.started = true;
         return true;
       }
+    }
+    return false;
+  }
+  /** Someone on foot makes way for a vehicle that waits for them, by walking to the nearest spot off its way. */
+  private makeWay(frames: readonly Frame[]): boolean {
+    if (this.trip) return false;
+    const from = this.pose, here = this.local;
+    for (const far of [1, 1.6, 2.4, 3.4, 4.6]) for (let i = 0; i < 12; i++) {
+      const a = (i * Math.PI) / 6, x = from.x + Math.sin(a) * far, z = from.z + Math.cos(a) * far, lz = here.z + Math.cos(a) * far * (this.site.flipped ? -1 : 1);
+      if (lz > YARD.dockWallZ - 0.8 || lz < RACK.frontZ + 0.5) continue;
+      const step: Step = { kind: 'move', to: { x, z }, reverse: false, at: { x, z } }, trip = rehearse(this.kind, this.frame, [step]), me = { kind: this.kind, frames: trip.frames };
+      const end = { kind: this.kind, frames: trip.frames.slice(-1) };
+      if (meet(end, { kind: 'dock', frames }) || this.others.some((o) => o !== this && near(trip.frames, o.ahead) && meet(me, { kind: o.kind, frames: o.ahead }))) continue;
+      // The work itself is planned again from there.
+      this.steps = [step];
+      this.aside = !!this.task && !!this.job;
+      this.started = false;
+      this.trip = trip;
+      this.end = 1;
+      this.wanted = null;
+      this.age = this.stuck = this.ran = 0;
+      return true;
     }
     return false;
   }
@@ -246,6 +271,7 @@ export class Forklift {
       // Looking for a free trip takes work, so it is tried twice a second.
       if (this.stuck > dt && Math.floor(this.stuck / 0.5) === before) return;
       if (!this.depart()) {
+        if (!this.onFoot && this.stuck > POLITE) for (const o of this.wanted?.blockers ?? []) if (o.onFoot) o.makeWay(this.wanted!.frames);
         // A queue resolves itself. In a circle, or behind someone parked, one has to squeeze past.
         if (this.stuck > FORCE && this.hopeless()) { if (this.depart('force')) this.forced++; }
         else if (this.stuck > STEP_ASIDE && this.task && !this.started && !this.aside && distance(this.pose, this.home) > 0.5) { this.park(); this.aside = true; }

@@ -14,7 +14,7 @@ export interface Frame { pose: Pose; lift: number; reach: number; speed: number;
 export interface Trip { frames: Frame[]; marks: { frame: number; step: number; run: () => void }[] }
 
 export const TICK = 0.1;
-const SPEED: Record<EquipmentKind, number> = { reach: 5.4, triple: 4.2, jack: 4.2, dock: 3.6, picker: 4.6, checker: 2.4, packer: 2.2, supervisor: 2.2 };
+const SPEED: Record<EquipmentKind, number> = { reach: 5.4, triple: 4.2, jack: 4.2, dock: 4.2, picker: 4.6, checker: 2.4, packer: 2.2, supervisor: 2.2 };
 const REVERSE = 3.4, TURN = 3.6, LIFT = 2.4, REACH = 2.6;
 /** Room kept between vehicles. */
 const CLEAR = 0.06;

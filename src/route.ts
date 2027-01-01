@@ -133,8 +133,9 @@ export class Route {
   stroll(x: number) { this.along(WALK_Z); this.go(x, WALK_Z); return this; }
   /** On foot, to stand beside a pallet. */
   walk(placeId: string, act: Step[]) {
-    const p = placePoint(this.site, parsePlace(placeId)), x = p.x + 1.2;
-    this.along(WALK_Z); this.go(x, WALK_Z); this.go(x, p.z); this.face(-Math.PI / 2);
+    // Between two pallets. Beside the last one of a dock's lanes others may be parked.
+    const place = parsePlace(placeId), p = placePoint(this.site, place), side = place.kind === 'lane' && (place.slot + 1) % INSIDE.laneCols.length === 0 ? -1 : 1, x = p.x + side * 1.2;
+    this.along(WALK_Z); this.go(x, WALK_Z); this.go(x, p.z); this.face((-side * Math.PI) / 2);
     this.add(...act);
     return this;
   }

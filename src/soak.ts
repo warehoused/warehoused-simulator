@@ -3,7 +3,7 @@
  * Usage: API_URL=… CREDENTIALS_FILE=… HOURS=10 pnpm soak
  */
 import { readFileSync } from 'node:fs';
-import { CLOCK_SCALE, siteIds, type CountDto, type InteriorDto, type MovementDto, type PalletDto, type StockLineDto } from '@warehoused/contracts';
+import { CLOCK_SCALE, parseDockId, parsePlace, siteIds, type CountDto, type InteriorDto, type MovementDto, type PalletDto, type StockLineDto } from '@warehoused/contracts';
 import { DeviceClient } from './client.js';
 import { DT, fastForward } from './lockstep.js';
 import { footprint, overlap } from './footprint.js';
@@ -54,6 +54,8 @@ const problems: string[] = [];
 const work = new Map<string, number>();
 let scans = 0, orders = 0, worstWait = 0, events = 0;
 const dockedAt = new Map<string, number>(), stays: number[] = [];
+/** Seconds dock workers spent driving, standing with work, and without work, and how far goods stood from their truck. */
+const dockWork = { driving: 0, standing: 0, free: 0 }, detours: number[] = [];
 
 const original = world.handleReply.bind(world);
 const sites = new Map<string, { siteId: string; kind: string }>();
@@ -77,19 +79,25 @@ world.handleReply = (sent, reply) => {
 for (const f of (await client.bootstrap()).tasks) sites.set(f.id, f);
 
 const carryOut = world.apply.bind(world);
-world.apply = (c) => { if (c.body.type === 'forklift.task') for (const t of [c.body.task, ...c.body.also]) sites.set(t.id, t); carryOut(c); };
+world.apply = (c) => { if (c.body.type === 'forklift.task') for (const t of [c.body.task, ...c.body.also]) {
+  sites.set(t.id, t);
+  const lane = t.kind === 'load' ? t.from : t.kind === 'unload' ? t.to : null, at = lane?.type === 'place' ? parsePlace(lane.placeId) : null;
+  if (at?.kind === 'lane' && t.dockId) detours.push(Math.abs(at.dock - parseDockId(t.dockId).index));
+} carryOut(c); };
 
 /** Seconds during which two vehicles stood in each other, per pair of kinds, by depth. Slight touches do not count. */
 const touching = new Map<string, number>(), TOUCH = 0.25;
-let working = 0;
+let working = 0, throughPeople = 0;
 const lookForOverlaps = () => {
   const all = [...world.forklifts.values()];
+  for (const a of all) if (a.kind === 'dock') dockWork[a.state !== 'working' ? 'free' : a.speed > 0 ? 'driving' : 'standing'] += DT;
   for (const [i, a] of all.entries()) {
     if (a.speed > 0) working += DT;
     for (const b of all.slice(i + 1)) {
       if (a.siteId !== b.siteId || (!a.speed && !b.speed) || overlap(a.pose, footprint(a.kind, !!a.carrying), b.pose, footprint(b.kind, !!b.carrying)) < TOUCH) continue;
       const pair = [a.kind, b.kind].sort().join('+');
       touching.set(pair, (touching.get(pair) ?? 0) + DT);
+      if (a.onFoot !== b.onFoot) throughPeople += DT;
     }
   }
 };
@@ -162,9 +170,13 @@ const held = (await Promise.all(SITES.map((s) => read<InteriorDto>(`sites/${s}/i
 const counts = (await Promise.all(SITES.map((s) => read<CountDto[]>(`counts?siteId=${s}`)))).flat();
 for (const c of counts) if (['counting', 'recount'].includes(c.status) && world.clock - Date.parse(c.openedAt) > 6 * 36e5) problems.push(`${c.id} has been open for hours`);
 const outcomes = Object.fromEntries([...new Set(counts.map((c) => c.outcome ?? c.status))].map((o) => [o, counts.filter((c) => (c.outcome ?? c.status) === o).length]));
-const took = (Date.now() - started) / 1000;
+const took = (Date.now() - started) / 1000, overlapPct = (Math.max(0, [...touching.values()].reduce((a, b) => a + b, 0)) / Math.max(1, working)) * 100, dockAverage = stays.reduce((a, b) => a + b, 0) / Math.max(1, stays.length);
+if (overlapPct >= 0.5) problems.push(`Vehicles stood in each other for ${overlapPct.toFixed(2)}% of their driving time`);
+if (throughPeople > 1) problems.push(`Vehicles drove through people for ${throughPeople.toFixed(1)} s`);
+// A short run has too few visits to judge.
+if (hours >= 10 && dockAverage > 120) problems.push(`Trucks stood at a dock for ${dockAverage.toFixed(0)} s on average`);
 console.log(JSON.stringify({
-  hours, orders, events, palletsMoved: scans, movements, work: Object.fromEntries(work), kinds: Object.fromEntries([...new Set(history.map((m) => m.kind))].map((k) => [k, history.filter((m) => m.kind === k).length])), expiryChecked: dated.length, overlapSeconds: Object.fromEntries([...touching].map(([k, v]) => [k, Math.round(v)])), overlapSharePct: Math.round(([...touching.values()].reduce((a, b) => a + b, 0) / Math.max(1, working)) * 1000) / 10, forcedTrips: [...world.forklifts.values()].reduce((n, f) => n + f.forced, 0), latestCounts: outcomes, inQuarantine: held, truckVisits: stays.length, averageDockSeconds: Math.round(stays.reduce((a, b) => a + b, 0) / Math.max(1, stays.length)),
+  hours, orders, events, palletsMoved: scans, movements, work: Object.fromEntries(work), kinds: Object.fromEntries([...new Set(history.map((m) => m.kind))].map((k) => [k, history.filter((m) => m.kind === k).length])), expiryChecked: dated.length, overlapSeconds: Object.fromEntries([...touching].map(([k, v]) => [k, Math.round(v)])), overlapSharePct: Math.round(([...touching.values()].reduce((a, b) => a + b, 0) / Math.max(1, working)) * 1000) / 10, forcedTrips: [...world.forklifts.values()].reduce((n, f) => n + f.forced, 0), latestCounts: outcomes, inQuarantine: held, truckVisits: stays.length, dockWorkPct: Object.fromEntries(Object.entries(dockWork).map(([k, n]) => [k, Math.round((n * 100) / (dockWork.driving + dockWork.standing + dockWork.free))])), docksFromGoods: Math.round((detours.reduce((a, b) => a + b, 0) / Math.max(1, detours.length)) * 100) / 100, averageDockSeconds: Math.round(stays.reduce((a, b) => a + b, 0) / Math.max(1, stays.length)),
   timesFasterThanMotion: Math.round(((hours * 3600) / CLOCK_SCALE / took) * 10) / 10, longestPhaseSeconds: Math.round(worstWait), tookSeconds: Math.round(took), problems: [...new Set(problems)].slice(0, 20),
 }, null, 2));
 process.exit(problems.length ? 1 : 0);
