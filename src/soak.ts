@@ -3,7 +3,7 @@
  * Usage: API_URL=… CREDENTIALS_FILE=… HOURS=10 pnpm soak
  */
 import { readFileSync } from 'node:fs';
-import { CLOCK_SCALE, type CountDto, type InteriorDto, type MovementDto, type PalletDto, type StockLineDto } from '@warehoused/contracts';
+import { CLOCK_SCALE, siteIds, type CountDto, type InteriorDto, type MovementDto, type PalletDto, type StockLineDto } from '@warehoused/contracts';
 import { DeviceClient } from './client.js';
 import { DT, fastForward } from './lockstep.js';
 import { footprint, overlap } from './footprint.js';
@@ -41,11 +41,12 @@ const goWrong = async (n: number) => {
   }
 };
 const stock = async () => new Map((await read<StockLineDto[]>('inventory')).map((l) => [`${l.siteId} ${l.skuId}`, { siteId: l.siteId, pallets: l.pallets, units: l.units }]));
-const SITES = ['WH-01', 'WH-02', 'WH-03', 'WH-04', 'WH-05'];
+const SITES: string[] = [];
 const latest = async (siteId: string) => (await read<MovementDto[]>(`movements?siteId=${siteId}`))[0]?.id ?? 0;
 
 const client = new DeviceClient(base, credentials.deviceKey);
-const world = new World(await client.bootstrap(), 7);
+const world = new World(await client.bootstrap(), Number(process.env.SEED ?? 7));
+SITES.push(...siteIds());
 await signIn();
 const before = await stock(), marks = new Map<string, number>();
 for (const s of SITES) marks.set(s, await latest(s));
@@ -76,7 +77,7 @@ world.handleReply = (sent, reply) => {
 for (const f of (await client.bootstrap()).tasks) sites.set(f.id, f);
 
 const carryOut = world.apply.bind(world);
-world.apply = (c) => { if (c.body.type === 'forklift.task') sites.set(c.body.task.id, c.body.task); carryOut(c); };
+world.apply = (c) => { if (c.body.type === 'forklift.task') for (const t of [c.body.task, ...c.body.also]) sites.set(t.id, t); carryOut(c); };
 
 /** Seconds during which two vehicles stood in each other, per pair of kinds, by depth. Slight touches do not count. */
 const touching = new Map<string, number>(), TOUCH = 0.25;
@@ -105,8 +106,8 @@ await fastForward(world, client, (hours * 3600) / CLOCK_SCALE, async (t) => {
     // Preparing includes picking the goods inside, which takes its turn behind other orders.
     if (truck.inPhase > (truck.phase === 'preparing' ? 900 : 600)) problems.push(`${truck.id} has been ${truck.phase} for ${Math.round(truck.inPhase)} s`);
   }
-  for (const f of world.forklifts.values()) if (f.state === 'working' && f.inState > 240) {
-    problems.push(`${f.id} has worked on one pallet for ${Math.round(f.inState)} s`);
+  for (const f of world.forklifts.values()) if (f.state === 'working' && f.inState > (f.kind === 'triple' ? 900 : 300)) {
+    problems.push(`${f.id} has worked on one trip for ${Math.round(f.inState)} s`);
     console.error(`At ${Math.round(t)} s ${f.id} is stuck. Around it:\n  ${[...world.forklifts.values()].filter((o) => o.siteId === f.siteId).map((o) => o.describe()).join('\n  ')}`);
   }
   const state = await client.bootstrap();
@@ -114,9 +115,9 @@ await fastForward(world, client, (hours * 3600) / CLOCK_SCALE, async (t) => {
     const siteId = truck.order?.originSiteId;
     if (truck.phase !== 'preparing' || truck.inPhase < 700 || !siteId) continue;
     const open = state.tasks.filter((x) => x.siteId === siteId), lanes = (await read<InteriorDto>(`sites/${siteId}/interior`)).places.filter((p) => p.id.includes('-L')), count = (kind: string, status: string) => open.filter((x) => x.kind === kind && x.status === status).length;
-    console.error(`At ${Math.round(t)} s ${truck.id} has waited ${Math.round(truck.inPhase)} s for ${truck.order!.shipmentId} at ${siteId}. Lanes free ${lanes.filter((p) => p.status === 'free').length} of ${lanes.length}. Waiting/active: ${['pick', 'case', 'putaway', 'replenish', 'quarantine', 'check', 'count', 'load', 'unload'].map((k) => `${k} ${count(k, 'pending')}/${count(k, 'assigned')}`).join(', ')}
+    console.error(`At ${Math.round(t)} s ${truck.id} has waited ${Math.round(truck.inPhase)} s for ${truck.order!.shipmentId} at ${siteId}. Lanes free ${lanes.filter((p) => p.status === 'free').length} of ${lanes.length}. Waiting/active: ${['pick', 'case', 'wrap', 'putaway', 'replenish', 'quarantine', 'check', 'count', 'load', 'unload'].map((k) => `${k} ${count(k, 'pending')}/${count(k, 'assigned')}`).join(', ')}
   ${open.filter((x) => x.shipmentId === truck.order!.shipmentId).map((x) => `${x.kind} ${x.status} ${x.forkliftId ?? ''} ${JSON.stringify(x.from)}`).join('\n  ')}
-  ${[...world.forklifts.values()].filter((o) => o.siteId === siteId && o.kind !== 'forklift').map((o) => o.describe()).join('\n  ')}`);
+  ${[...world.forklifts.values()].filter((o) => o.siteId === siteId).map((o) => o.describe()).join('\n  ')}`);
   }
   const taken = state.visits.filter((v) => v.state === 'assigned' || v.state === 'docked').map((v) => v.dockId);
   if (new Set(taken).size !== taken.length) problems.push('Two trucks share a dock');
@@ -148,7 +149,7 @@ for (const m of [...history].sort((x, y) => x.id - y.id)) {
   if (m.kind === 'release') blocked.delete(m.palletId);
   if (m.kind === 'ship') { shipped.push(m); if (blocked.has(m.palletId)) problems.push(`${m.palletId} was shipped while it was blocked`); }
 }
-const perishable = new Set((await read<InteriorDto>('sites/WH-01/interior')).skus.filter((s) => s.shelfDays !== null).map((s) => s.id)), dated = shipped.filter((m) => perishable.has(m.skuId));
+const perishable = new Set((await read<InteriorDto>(`sites/${SITES[0]}/interior`)).skus.filter((s) => s.shelfDays !== null).map((s) => s.id)), dated = shipped.filter((m) => perishable.has(m.skuId));
 for (let i = 0; i < dated.length; i += 10) await Promise.all(dated.slice(i, i + 10).map(async (m) => {
   const p = await read<PalletDto>(`pallets/${m.palletId}`);
   if (p.expiresAt && p.expiresAt <= m.at) problems.push(`${p.id} was shipped after it expired`);

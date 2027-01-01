@@ -87,7 +87,7 @@ export class Route {
    * A selector's round: up one aisle and down the next, always on the right, so two can pass.
    * The operator walks across to either side. `take` gives the work at a stop.
    */
-  round(stops: readonly TaskStop[], take: (stop: TaskStop) => { act: Step[]; fork: number }) {
+  round<S extends TaskStop>(stops: readonly S[], take: (stop: S) => { act: Step[]; fork: number }) {
     const names = aislesOf(this.hall), at = (s: TaskStop) => { const p = parsePlace(s.placeId); if (p.kind !== 'rack') throw new Error(s.placeId); return { aisle: p.aisle, z: placePoint(this.site, p).z }; };
     const aisles = [...new Set(stops.map((s) => at(s).aisle))].sort((a, b) => names.indexOf(a) - names.indexOf(b));
     if (aisles.length > 1 && Math.abs(aisleX(this.site, aisles.at(-1)!) - this.at.x) < Math.abs(aisleX(this.site, aisles[0]!) - this.at.x)) aisles.reverse();
@@ -121,13 +121,16 @@ export class Route {
   }
   /** A dock worker takes a pallet to or from a lane spot or a truck, from the corridor. */
   serve(spot: Spot, act: Step[]) {
-    const p = spot.type === 'dock' ? { x: dockX(this.site, parseDockId(spot.dockId).index), z: -4.1 } : placePoint(this.site, parsePlace(spot.placeId)), out = spot.type === 'dock' ? 1 : -1;
+    const p = spot.type === 'dock' ? { x: dockX(this.site, parseDockId(spot.dockId).index), z: -4.1 } : placePoint(this.site, parsePlace(spot.placeId)), out = p.z > INSIDE.corridorZ ? 1 : -1;
     this.corridor(p.x);
     this.face(out > 0 ? 0 : Math.PI);
     this.along(p.z - out * JACK_FORKS);
     this.add(...act);
     return this;
   }
+  /** Leaves what was just set down, towards the racks. */
+  back() { this.along(INSIDE.laneRows[0]! - 2.2 - (this.long ? TRIPLE_FORKS[2]! : 1)); return this; }
+  stroll(x: number) { this.along(WALK_Z); this.go(x, WALK_Z); return this; }
   /** On foot, to stand beside a pallet. */
   walk(placeId: string, act: Step[]) {
     const p = placePoint(this.site, parsePlace(placeId)), x = p.x + 1.2;

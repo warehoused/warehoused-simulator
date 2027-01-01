@@ -1,4 +1,4 @@
-import { homePose, parseDockId, siteLayout, toWorldPose, type DeviceEventInput, type EquipmentKind, type Hall, type Pose, type SiteLayout, type Spot, type TaskDto, type Vec2 } from '@warehoused/contracts';
+import { homePose, parsePlace, siteLayout, toWorldPose, type DeviceEventInput, type EquipmentKind, type Hall, type Pose, type SiteLayout, type Spot, type TaskDto } from '@warehoused/contracts';
 import { distance } from './path.js';
 import { later, meet, near, rehearse, TICK, type Frame, type Step, type Trip } from './plan.js';
 import { Route } from './route.js';
@@ -20,9 +20,10 @@ const STEP_ASIDE = 5, FORCE = 8;
 /** What really stands on a pallet the records say holds `units`. */
 export type Reality = (palletId: string, units: number) => number;
 
-/** A yard forklift, an aisle truck, an order picker or a goods-in clerk. All plan in the site's local frame. */
-/** A task, with one place per pallet when several are picked in one round. */
-export type Work = TaskDto & { drops?: string[] };
+/** A task, with the others of the same trip when several pallets are picked in one round. */
+export type Work = TaskDto & { also?: TaskDto[] };
+
+/** Anyone who works inside, with or without a vehicle. All plan in the site's local frame. */
 
 export class Forklift {
   pose: Pose;
@@ -33,6 +34,8 @@ export class Forklift {
   reach = 0;
   task: TaskDto | null = null;
   carrying: string | null = null;
+  /** Pallets on the forks. */
+  load = 1;
   state: 'free' | 'working' | 'asking' | 'charging' | 'fault' = 'free';
   inState = 0;
   /** Trips that started although nobody could get out of the way. */
@@ -102,13 +105,20 @@ export class Forklift {
       const real = this.reality(task.palletId, task.units), seen = this.rand() < MISREAD ? Math.max(0, real - 3) : real;
       return (from) => { const r = this.route(from).rack(placeOf(task.from), [{ kind: 'wait', seconds: 4 }]); r.steps.push(finish(() => this.emit({ type: 'pallet.counted', ...ids, units: seen }))); return r.steps; };
     }
+    if (task.kind === 'wrap') return (from) => this.route(from).walk(placeOf(task.from), [{ kind: 'wait', seconds: 6 }, finish(() => this.emit({ type: 'pallet.scanned', ...ids }))]).steps;
     if (task.kind === 'case') {
-      const drops = task.drops ?? [placeOf(task.to)], stops = task.stops ?? [];
+      const parts = [task, ...(task.also ?? [])], stops = parts.flatMap((p, fork) => (p.stops ?? []).map((s) => ({ ...s, fork })));
       return (from) => {
-        const r = this.route(from).round(stops, (stop) => ({ fork: Math.max(0, stops.indexOf(stop) % drops.length), act: [{ kind: 'wait', seconds: Math.min(8, 2.5 + stop.units * 0.06) }, this.do(() => { this.carrying = task.look; }, true)] }));
+        const r = this.route(from).round(stops, (stop) => ({ fork: stop.fork, act: [{ kind: 'wait', seconds: Math.min(8, 2.5 + stop.units * 0.06) }, this.do(() => { this.carrying = task.look; this.load = parts.length; }, true)] }));
         // The pallet at the tips of the forks goes down first.
-        drops.map((id, fork) => ({ id, fork })).reverse().forEach(({ id, fork }) => r.lane(id, [{ kind: 'wait', seconds: 1 }, ...(fork ? [] : [this.do(() => { this.carrying = null; }, false)])], fork));
-        r.steps.push(finish(() => this.emit({ type: 'pallet.scanned', ...ids })));
+        for (let fork = parts.length - 1; fork >= 0; fork--) {
+          const part = parts[fork]!;
+          r.lane(placeOf(part.to), [{ kind: 'wait', seconds: 1 }, fork ? this.do(() => { this.load = fork; }) : this.do(() => { this.carrying = null; }, false)], fork);
+          // Reported once the vehicle has backed out, so nobody is sent to a pallet that is still in the way.
+          r.back();
+          r.steps.push(fork ? this.do(() => this.emit({ type: 'pallet.scanned', taskId: part.id, forkliftId: this.id })) : finish(() => this.emit({ type: 'pallet.scanned', ...ids })));
+          if (fork) r.pause();
+        }
         return r.steps;
       };
     }
@@ -127,13 +137,19 @@ export class Forklift {
       const r = this.route(from);
       for (const [spot, act] of [[task.from, take], [task.to!, leave]] as const) {
         if (this.kind === 'dock') r.serve(spot, [...act]);
-        else if (/Q|-L/.test(placeOf(spot))) r.lane(placeOf(spot), [...act]);
+        else if (parsePlace(placeOf(spot)).kind !== 'rack') r.lane(placeOf(spot), [...act]);
         else r.rack(placeOf(spot), [...act]);
       }
       // The scan happens when the forks are clear, so the next job never starts with them in a rack.
       r.steps.push(finish(() => this.emit({ type: 'pallet.scanned', ...ids })));
       return r.steps;
     };
+  }
+  /** The supervisor walks the floor and stops here and there. */
+  private stroll() {
+    const half = this.hall.width / 2 - 12;
+    this.steps = this.route(this.local).stroll(this.hall.x + (this.rand() * 2 - 1) * half).steps;
+    this.inState = this.rand() * 15;
   }
   private park() {
     this.halt();
@@ -156,7 +172,8 @@ export class Forklift {
     }
     if (this.speed > 0 && !this.onFoot) this.battery = Math.max(2, this.battery - DRAIN * dt);
     const home = distance(this.pose, this.home) < 0.5;
-    if (this.state === 'free' && this.inState > 0.6 && !this.steps.length && !home) this.park();
+    if (this.kind === 'supervisor') { if (this.inState > 25 && !this.steps.length) this.stroll(); }
+    else if (this.state === 'free' && this.inState > 0.6 && !this.steps.length && !home) this.park();
     if (this.state === 'free' && this.inState > 1 && this.battery < 24) {
       this.set('asking');
       this.emit({ type: 'forklift.charging', forkliftId: this.id, battery: Math.round(this.battery) });

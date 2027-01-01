@@ -1,5 +1,5 @@
 import {
-  bezier, dockedPose, EDGES, parseDockId, roundCorners, routeToEdge, routeToGate, siteLayout, stagePose, toWorld, toWorldPose, TRUCK, YARD,
+  bezier, dockedPose, EDGES, gateIn, gateOut, parseDockId, roundCorners, routeToEdge, routeToGate, siteLayout, stagePose, toWorld, toWorldPose, TRUCK, YARD,
   type DeviceEventInput, type Edge, type Pose, type SiteLayout, type Vec2,
 } from '@warehoused/contracts';
 import { Path, turn } from './path.js';
@@ -101,7 +101,7 @@ export class Truck {
   dock(siteId: string, dockId: string) {
     const site = siteLayout(siteId), p = this.local(site), d = dockedPose(site, parseDockId(dockId).index), lane = YARD.laneZ;
     let approach: Vec2[], side = 1;
-    if (p.x < -YARD.gateOut.x + 8 && p.z > lane + 4) approach = [p, { x: p.x, z: lane }, { x: d.x + 9, z: lane }];
+    if (p.x < gateIn(site).x + 8 && p.z > lane + 4) approach = [p, { x: p.x, z: lane }, { x: d.x + 9, z: lane }];
     else if (p.z > lane + 6) {
       if (d.x + 9 >= p.x + 14) approach = [p, { x: p.x + 5, z: p.z }, { x: p.x + 12, z: lane }, { x: d.x + 9, z: lane }];
       else { approach = [p, { x: p.x + 11, z: p.z }, { x: p.x + 11, z: lane }, { x: d.x - 9, z: lane }]; side = -1; }
@@ -119,7 +119,7 @@ export class Truck {
     ]);
   }
   depart(siteId: string, dockId: string, nextSiteId: string | null) {
-    const site = siteLayout(siteId), p = this.local(site), out = YARD.gateOut;
+    const site = siteLayout(siteId), p = this.local(site), out = gateOut(site);
     this.set('departing');
     const path = this.path(site, [p, { x: p.x, z: YARD.laneZ }, { x: out.x, z: YARD.laneZ }, out], 9);
     this.go([{

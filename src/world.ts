@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import {
-  CLOCK_SCALE, dockedPose, parseDockId, PalletLook, SITE_LAYOUTS, siteLayout, stagePose, YARD,
-  type DeviceBootstrap, type DeviceCommand, type DeviceEvent, type DeviceEventInput, type DeviceEventReply, type Position, type Route,
+  CLOCK_SCALE, dockedPose, dockId, docksOf, dockX, gateIn, parseDockId, PalletLook, setLayouts, SITE_LAYOUTS, siteLayout, spotHall, stagePose,
+  type DeviceBootstrap, type DeviceCommand, type DeviceEvent, type DeviceEventInput, type DeviceEventReply, type Position, type Route, type TaskDto,
 } from '@warehoused/contracts';
 import { Forklift, type Reality } from './forklift.js';
 import { seeded, type Random } from './random.js';
 import { Truck } from './truck.js';
 
-const CUSTOMERS = ['Alder & Finch', 'Brightwell Foods', 'Corvid Outdoor', 'Dunmore Retail', 'Elmgate Home', 'Fenwick Medical', 'Garrow Tools', 'Hallam Books'];
+const CUSTOMERS = ['Alder & Finch Grocers', 'Brightwell Foods', 'Corner Pantry', 'Dunmore Supermarkets', 'Elmgate Cafés', 'Fenwick Catering', 'Garrow Hotels', 'Hallam Schools'];
 /** Share of pallets whose records are slightly wrong, badly wrong, or about nothing at all. */
 const SLIPS = { small: 0.03, large: 0.006, gone: 0.0015 };
 /** The same pallet and records always give the same number, so a second count confirms the first and a restart forgets nothing. */
@@ -21,6 +21,9 @@ export function slip(palletId: string, units: number): number {
   if (r < SLIPS.gone + SLIPS.large + SLIPS.small) return Math.max(1, units - Math.max(1, Math.floor(units * 0.015)));
   return units;
 }
+const SUPPLIERS = ['Bramley Mills', 'Coldharbour Dairy', 'Delmar Imports', 'Eastfield Farms', 'Foxley Drinks', 'Greenacre Foods'];
+/** How much of a full pallet's stock leaves with a mixed one. */
+const MIXED_SHARE = 0.35;
 const CITIES = ['Bristol', 'Leeds', 'Norwich', 'Cardiff', 'Exeter', 'York', 'Dundee', 'Lincoln'];
 
 /** The physical yard: vehicles, their motion, and what they report. Knows nothing about networking. */
@@ -41,10 +44,11 @@ export class World {
   /** Pallets a demo incident has taken cases from. */
   private readonly disturbed = new Map<string, number>();
   private readonly reality: Reality = (palletId, units) => this.disturbed.get(palletId) ?? slip(palletId, units);
-  /** Loads minus unloads per site, to keep stock level over time. */
+  /** Full pallets out minus in, per hall, to keep stock level over time. */
   private readonly outflow = new Map<string, number>();
 
   constructor(state: DeviceBootstrap, seed = Date.now()) {
+    setLayouts(state.layouts);
     this.rand = seeded(seed);
     this.clock = Date.parse(state.clock);
     this.speed = state.speed;
@@ -55,10 +59,11 @@ export class World {
 
     for (const f of state.forklifts) {
       const at = positions.get(f.id);
-      const forklift = new Forklift(f.id, f.siteId, f.slot, at?.b ?? 45 + this.rand() * 55, this.emit, f.kind, this.rand, this.reality);
+      const forklift = new Forklift(f.id, f.siteId, f.hall, f.slot, at?.b ?? 45 + this.rand() * 55, this.emit, f.kind, this.rand, this.reality);
       if (at) { forklift.pose = { x: at.x, z: at.z, h: at.h }; }
-      const task = state.tasks.find((t) => t.forkliftId === f.id && t.status === 'assigned');
-      if (task) forklift.assign(task);
+      // A selector carries on with every pallet of its trip that is not down yet.
+      const [task, ...also] = state.tasks.filter((t) => t.forkliftId === f.id && t.status === 'assigned');
+      if (task) { forklift.assign({ ...task, also }); for (const t of [task, ...also]) this.note(t); }
       else if (f.status === 'charging') forklift.charge();
       else if (f.status === 'fault') forklift.breakDown(10);
       this.forklifts.set(f.id, forklift);
@@ -69,6 +74,7 @@ export class World {
       this.trucks.set(t.id, truck);
       const visit = state.visits.find((v) => v.truckId === t.id);
       const s = state.shipments.find((x) => x.truckId === t.id);
+      if (s?.hall) this.halls.set(t.id, s.hall);
       if (s) truck.order = { shipmentId: s.id, originSiteId: s.originSiteId, destSiteId: s.destSiteId, pallets: s.pallets };
       if (visit) {
         const site = siteLayout(visit.siteId), docked = visit.dockId ? dockedPose(site, parseDockId(visit.dockId).index) : null;
@@ -78,7 +84,7 @@ export class World {
           if (visit.state === 'complete') truck.depart(visit.siteId, visit.dockId!, s?.status === 'loaded' ? s.destSiteId : null);
         } else {
           if (visit.stageSlot !== null) truck.place('staged', visit.siteId, stagePose(visit.stageSlot));
-          else truck.place('gate', visit.siteId, { ...YARD.gateIn, h: Math.PI });
+          else truck.place('gate', visit.siteId, { ...gateIn(site), h: Math.PI });
           if (visit.state === 'assigned') truck.dock(visit.siteId, visit.dockId!);
         }
       } else if (!s) truck.rest(1 + ((i * 11) % state.trucks.length) * 7 + this.rand() * 8);
@@ -93,19 +99,20 @@ export class World {
   };
   takeEvents() { return this.events.splice(0, 100); }
 
+  /** The hall each truck was last sent to. */
+  private readonly halls = new Map<string, string>();
   /** Stands in for the order feed of an ERP. */
   private readonly order = (truck: Truck) => {
-    const busy = (siteId: string) => [...this.trucks.values()].filter((t) => t.order && (t.order.originSiteId === siteId || t.order.destSiteId === siteId)).length / siteLayout(siteId).docks;
-    const sites = SITE_LAYOUTS.map((s) => ({ id: s.id, rank: busy(s.id) + this.rand() * 0.9 })).sort((a, b) => a.rank - b.rank);
-    const site = sites[0]!.id;
-    const pick = <T>(list: T[]) => list[Math.floor(this.rand() * list.length)]!;
-    const city = pick(CITIES), out = this.outflow.get(site) ?? 0;
-    const kind = out > 12 ? 'in' : out < -12 ? 'out' : pick(['in', 'in', 'out', 'out', 'transfer'] as const);
-    const origin = kind === 'in' ? null : site, dest = kind === 'in' ? site : kind === 'transfer' ? sites[1]!.id : null;
-    const minutes = (kind === 'transfer' ? 60 : 45) + this.rand() * 45;
+    // The hall with the fewest trucks per dock gets the next order.
+    const work = new Map<string, number>();
+    for (const t of this.trucks.values()) if (t.order) { const key = `${t.order.originSiteId ?? t.order.destSiteId}${this.halls.get(t.id)}`; work.set(key, (work.get(key) ?? 0) + 1); }
+    const places = SITE_LAYOUTS.flatMap((s) => s.halls.map((h) => ({ siteId: s.id, hall: h.code, rank: (work.get(s.id + h.code) ?? 0) / h.docks + this.rand() * 0.6 }))).sort((a, b) => a.rank - b.rank);
+    const { siteId, hall } = places[0]!, pick = <T>(list: T[]) => list[Math.floor(this.rand() * list.length)]!;
+    const city = pick(CITIES), out = this.outflow.get(siteId + hall) ?? 0, arriving = out > 8 || (out > -8 && this.rand() < 0.4), minutes = 45 + this.rand() * 45;
+    this.halls.set(truck.id, hall);
     this.emit({
-      type: 'order.received', truckId: truck.id, carrier: truck.carrier, customer: pick(CUSTOMERS), originSiteId: origin, destSiteId: dest,
-      origin: origin ?? city, destination: dest ?? city, pallets: 4 + Math.floor(this.rand() * 5), dueAt: new Date(this.clock + minutes * 6e4).toISOString(),
+      type: 'order.received', truckId: truck.id, hall, carrier: truck.carrier, customer: pick(arriving ? SUPPLIERS : CUSTOMERS), originSiteId: arriving ? null : siteId, destSiteId: arriving ? siteId : null,
+      origin: arriving ? city : siteId, destination: arriving ? siteId : city, pallets: 4 + Math.floor(this.rand() * 5), dueAt: new Date(this.clock + minutes * 6e4).toISOString(),
     });
   };
 
@@ -132,14 +139,14 @@ export class World {
       return;
     }
     const forklift = this.forklifts.get(c.forkliftId);
-    if (c.type === 'forklift.task') { this.tasks.set(c.task.id, { truckId: c.task.truckId, siteId: c.task.siteId, kind: c.task.kind }); forklift?.assign(c.task); }
+    if (c.type === 'forklift.task') { for (const t of [c.task, ...c.also]) this.note(t); forklift?.assign({ ...c.task, also: c.also }); }
     else if (c.type === 'forklift.cancel') { if (forklift?.task?.id === c.taskId) forklift.cancel(); }
     else forklift?.breakDown(c.seconds);
   }
   private readonly docks = new Map<string, string>();
   private nearestDock(truck: Truck, siteId: string) {
     const site = siteLayout(siteId), f = site.flipped ? -1 : 1, x = (truck.pose.x - site.center.x) * f;
-    return `${siteId}-D${Math.round(x / YARD.dockSpacing + (site.docks - 1) / 2) + 1}`;
+    return dockId(siteId, Array.from({ length: docksOf(site) }, (_, i) => i).reduce((a, b) => (Math.abs(dockX(site, b) - x) < Math.abs(dockX(site, a) - x) ? b : a)));
   }
 
   handleReply(sent: DeviceEvent[], reply: DeviceEventReply) {
@@ -154,14 +161,19 @@ export class World {
     }
     for (const c of reply.commands) this.apply(c);
   }
-  private readonly tasks = new Map<string, { truckId: string | null; siteId: string; kind: string }>();
+  private readonly tasks = new Map<string, TaskDto>();
+  /** Mixed pallets, which take less out of stock than a full one. */
+  private readonly mixed = new Set<string>();
+  private note(t: TaskDto) { this.tasks.set(t.id, t); if (t.kind === 'case') this.mixed.add(t.palletId); }
   private countPallet(taskId: string) {
     const t = this.tasks.get(taskId);
     if (!t) return;
     this.tasks.delete(taskId);
     const truck = t.truckId && this.trucks.get(t.truckId);
     if (truck && (t.kind === 'load' || t.kind === 'unload')) truck.handled++;
-    if (t.kind === 'load' || t.kind === 'unload') this.outflow.set(t.siteId, (this.outflow.get(t.siteId) ?? 0) + (t.kind === 'load' ? 1 : -1));
+    if (t.kind !== 'load' && t.kind !== 'unload') return;
+    const key = `${t.siteId}${spotHall(t.kind === 'load' ? t.from : t.to!).code}`, share = this.mixed.delete(t.palletId) ? MIXED_SHARE : 1;
+    this.outflow.set(key, (this.outflow.get(key) ?? 0) + (t.kind === 'load' ? share : -1));
   }
 
   // ---------------------------------------------------------- time
@@ -183,7 +195,7 @@ export class World {
     }
     for (const f of this.forklifts.values()) {
       const look = PalletLook.safeParse(f.carrying);
-      positions.push({ id: f.id, kind: f.kind, x: r2(f.pose.x), z: r2(f.pose.z), h: r2(f.pose.h), v: r2(f.speed * 3.6), ...(f.kind !== 'checker' && { b: r2(f.battery) }), ...(f.kind === 'reach' && { y: r2(f.lift), r: r2(f.reach) }), ...(f.kind === 'picker' && { y: r2(f.lift) }), ...(look.success && { c: look.data }) });
+      positions.push({ id: f.id, kind: f.kind, x: r2(f.pose.x), z: r2(f.pose.z), h: r2(f.pose.h), v: r2(f.speed * 3.6), ...(!f.onFoot && { b: r2(f.battery) }), ...(f.kind === 'reach' && { y: r2(f.lift), r: r2(f.reach) }), ...(f.kind === 'picker' && { y: r2(f.lift) }), ...(look.success && { c: look.data, ...(f.load > 1 && { n: f.load }) }) });
     }
     return { clock: new Date(this.clock).toISOString(), positions, routes };
   }
