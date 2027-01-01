@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { dockId, siteLayout, TRUCK, YARD, type DeviceBootstrap, type DeviceCommandBody, type ForkliftDto, type TruckDto } from '@warehoused/contracts';
+import { aisleX, dockId, siteLayout, TRUCK, YARD, type DeviceBootstrap, type DeviceCommandBody, type ForkliftDto, type TruckDto } from '@warehoused/contracts';
+import { footprint, overlap } from '../src/footprint.js';
+import type { Forklift } from '../src/forklift.js';
+import { busy } from '../src/traffic.js';
 import { slip, World } from '../src/world.js';
 
 const truck = (id: string): TruckDto => ({ id, carrier: 'Test', driver: 'A', plate: 'B', status: 'off_site', siteId: null, shipmentId: null, version: 1 });
 const forklift = (id: string, slot: number): ForkliftDto => ({ id, siteId: 'WH-01', kind: 'forklift', model: 'M', operator: 'O', slot, status: 'idle', taskId: null, dockId: null, movesToday: 0, version: 1 });
 const state = (over: Partial<DeviceBootstrap> = {}): DeviceBootstrap => ({
-  contractVersion: '0.3.0', clock: '2026-01-01T08:00:00.000Z', speed: 1, paused: false, lastCommandId: 0, telemetrySeq: 0,
+  contractVersion: '0.4.0', clock: '2026-01-01T08:00:00.000Z', speed: 1, paused: false, lastCommandId: 0, telemetrySeq: 0,
   trucks: [truck('TRK-1')], forklifts: [forklift('FL-1', 0)], visits: [], tasks: [], shipments: [], positions: [], ...over,
 });
 let commandId = 0;
@@ -93,6 +96,9 @@ describe('forklift', () => {
   });
 });
 
+/** Pairs of vehicles that stand in each other. */
+const touching = (all: Forklift[]) => all.flatMap((a, i) => all.slice(i + 1).filter((b) => a.siteId === b.siteId && overlap(a.pose, footprint(a.kind, !!a.carrying), b.pose, footprint(b.kind, !!b.carrying)) > 0.1)).length;
+
 describe('inside the building', () => {
   const reach = (id: string, slot: number): ForkliftDto => ({ ...forklift(id, slot), kind: 'reach' });
   const spot = (placeId: string) => ({ type: 'place' as const, placeId });
@@ -113,12 +119,14 @@ describe('inside the building', () => {
     expect(droppedAt).toBeCloseTo(0.2 + 3 * 2.3, 1);
     expect([top, side, f.lift, f.reach].map((n) => Math.round(n * 10) / 10)).toEqual([7.1, 2.6, 0, 0]);
   });
-  it('lets one vehicle at a time into an aisle', () => {
-    const w = new World(state({ forklifts: [reach('RT-1', 0), reach('RT-2', 1), reach('RT-3', 2)] }), 3), all = [...w.forklifts.values()], z = siteLayout('WH-01').center.z;
+  it('lets nobody drive through anybody in an aisle', () => {
+    const w = new World(state({ forklifts: [reach('RT-1', 0), reach('RT-2', 1), reach('RT-3', 2)] }), 3), all = [...w.forklifts.values()]; let hits = 0;
     all.forEach((f, i) => send(w, job(f.id, 'pick', `WH-01-C0${i * 2 + 1}-2`, `WH-01-L1-0${i + 1}`)));
-    for (let t = 0; t < 200; t += 0.1) { w.step(0.1); expect(all.filter((f) => f.pose.z - z < -21.5).length).toBeLessThanOrEqual(1); }
+    for (let t = 0; t < 200; t += 0.1) { w.step(0.1); hits += touching(all); }
+    expect(hits).toBe(0);
     expect(all.every((f) => !f.task)).toBe(true);
   });
+  const jack = (id: string, slot: number): ForkliftDto => ({ ...forklift(id, slot), kind: 'jack' });
   const picker = (id: string, slot: number): ForkliftDto => ({ ...forklift(id, slot), kind: 'picker' });
   it('rises to a position to count it, and reports what is really there', () => {
     const w = new World(state({ trucks: [], forklifts: [picker('PK-1', 0)] }), 3), f = w.forklifts.get('PK-1')!;
@@ -129,13 +137,13 @@ describe('inside the building', () => {
     expect(top).toBeCloseTo(4.6, 1);
     expect([f.lift, f.task]).toEqual([0, null]);
   });
-  it('picks cases from several faces, holding one aisle at a time', () => {
-    const w = new World(state({ trucks: [], forklifts: [picker('PK-1', 0)] }), 3), f = w.forklifts.get('PK-1')!, order = job('PK-1', 'case', 'WH-01-B01-1', 'WH-01-L1-04'), visited = new Set<string>();
-    const stops = ['WH-01-B01-1', 'WH-01-B04-1', 'WH-01-G02-1'].map((placeId) => ({ placeId, palletId: placeId, skuId: 'S', units: 10 })), locks = (w as unknown as { locks: Map<string, string> }).locks;
+  it('picks cases from several faces, one aisle after the other', () => {
+    const w = new World(state({ trucks: [], forklifts: [jack('PJ-1', 0)] }), 3), f = w.forklifts.get('PJ-1')!, order = job('PJ-1', 'case', 'WH-01-B01-1', 'WH-01-L1-04'), visited = new Set<string>();
+    const stops = ['WH-01-B01-1', 'WH-01-B04-1', 'WH-01-G02-1'].map((placeId) => ({ placeId, palletId: placeId, skuId: 'S', units: 10 })), site = siteLayout('WH-01');
     send(w, { ...order, task: { ...order.task, stops } });
-    for (let t = 0; t < 200 && f.task; t += 0.1) { w.step(0.1); expect(locks.size).toBeLessThanOrEqual(1); locks.forEach((_, aisle) => visited.add(aisle)); }
+    for (let t = 0; t < 200 && f.task; t += 0.1) { w.step(0.1); if (f.pose.z - site.center.z < -22) visited.add(['B', 'G'].find((a) => Math.abs(aisleX(site, a) - (f.pose.x - site.center.x)) < 0.5) ?? 'elsewhere'); }
     expect(f.task).toBeNull();
-    expect([...visited]).toEqual(['WH-01-B', 'WH-01-G']);
+    expect([...visited]).toEqual(['B', 'G']);
     expect(w.takeEvents().map((e) => e.type)).toEqual(['pallet.scanned']);
   });
   it('counts a pallet where it stands', () => {
@@ -160,3 +168,12 @@ it('gives a pallet the same mistake every time, and mostly none', () => {
   for (const p of wrong) expect(slip(p, 100)).toBe(slip(p, 100));
   expect(wrong.some((p) => slip(p, 100) === 0)).toBe(true);
 });
+
+it.each(['WH-01', 'WH-02', 'WH-05'])('keeps a full %s moving without vehicles driving through each other', (siteId) => {
+  const r = busy(siteId, 6);
+  expect(r.touchingPct).toBeLessThan(1);
+  expect(r.longestTask).toBeLessThan(200);
+  expect(Object.keys(r.perMinute).sort()).toEqual(['checker', 'forklift', 'jack', 'picker', 'reach']);
+  expect(r.perMinute.reach).toBeGreaterThan(2.5);
+  expect(r.perMinute.forklift).toBeGreaterThan(3.5);
+}, 30_000);

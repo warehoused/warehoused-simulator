@@ -1,6 +1,6 @@
 # Warehoused simulator
 
-Moves trucks, forklifts, aisle trucks, order pickers and checkers through the yards and buildings of [Warehoused](https://github.com/warehoused/warehoused-api). It uses only the public device API, so real trackers and scanners can replace it without changing the API.
+Moves trucks, forklifts, aisle trucks, order pickers, pallet jacks and checkers through the yards and buildings of [Warehoused](https://github.com/warehoused/warehoused-api). It uses only the public device API, so real trackers and scanners can replace it without changing the API.
 
 It decides how things move. The API decides what may happen: which dock a truck gets, which forklift takes a pallet, and when a truck may leave.
 
@@ -16,6 +16,10 @@ CREDENTIALS_FILE=../warehoused-api/.data/demo-credentials.json pnpm dev
 | `WARM_UP` | `110` seconds of motion before going live, so a new yard is not empty |
 
 Yard time runs ten times faster than motion. The dashboard can speed both up.
+
+## Traffic
+
+Vehicles do not drive through each other. Before setting off, each one plans its trip against the trips everyone else has already planned, and waits until there is room. If two really block each other, one squeezes past. `pnpm traffic` keeps every building full and reports work per minute and how often vehicles touch.
 
 ## Mistakes in the stock
 

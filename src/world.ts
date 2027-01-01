@@ -3,7 +3,7 @@ import {
   CLOCK_SCALE, dockedPose, parseDockId, PalletLook, SITE_LAYOUTS, siteLayout, stagePose, YARD,
   type DeviceBootstrap, type DeviceCommand, type DeviceEvent, type DeviceEventInput, type DeviceEventReply, type Position, type Route,
 } from '@warehoused/contracts';
-import { Forklift, type AisleLocks, type Reality } from './forklift.js';
+import { Forklift, type Reality } from './forklift.js';
 import { seeded, type Random } from './random.js';
 import { Truck } from './truck.js';
 
@@ -35,7 +35,7 @@ export class World {
   private events: DeviceEvent[] = [];
   private readonly applied = new Set<number>();
   private readonly rand: Random;
-  private readonly locks: AisleLocks = new Map();
+  private readonly bySite = new Map<string, Forklift[]>();
   /** Last command fetched on request, see `catchUp`. */
   cursor = 0;
   /** Pallets a demo incident has taken cases from. */
@@ -55,13 +55,14 @@ export class World {
 
     for (const f of state.forklifts) {
       const at = positions.get(f.id);
-      const forklift = new Forklift(f.id, f.siteId, f.slot, at?.b ?? 45 + this.rand() * 55, this.emit, f.kind, this.rand, this.locks, this.reality);
-      if (at) { forklift.pose = { x: at.x, z: at.z, h: at.h }; forklift.claimAisle(); }
+      const forklift = new Forklift(f.id, f.siteId, f.slot, at?.b ?? 45 + this.rand() * 55, this.emit, f.kind, this.rand, this.reality);
+      if (at) { forklift.pose = { x: at.x, z: at.z, h: at.h }; }
       const task = state.tasks.find((t) => t.forkliftId === f.id && t.status === 'assigned');
       if (task) forklift.assign(task);
       else if (f.status === 'charging') forklift.charge();
       else if (f.status === 'fault') forklift.breakDown(10);
       this.forklifts.set(f.id, forklift);
+      this.bySite.set(f.siteId, [...(this.bySite.get(f.siteId) ?? []), forklift]);
     }
     state.trucks.forEach((t, i) => {
       const truck = new Truck(t.id, t.carrier, this.emit, this.rand, this.order);
@@ -168,7 +169,7 @@ export class World {
     this.clock += dt * 1000 * CLOCK_SCALE;
     const trucks = [...this.trucks.values()];
     for (const t of trucks) t.step(dt, trucks);
-    for (const f of this.forklifts.values()) f.step(dt);
+    for (const f of this.forklifts.values()) f.step(dt, this.bySite.get(f.siteId));
   }
 
   telemetry(): { clock: string; positions: Position[]; routes: Route[] } {

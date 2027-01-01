@@ -5,7 +5,8 @@
 import { readFileSync } from 'node:fs';
 import { CLOCK_SCALE, type CountDto, type InteriorDto, type MovementDto, type PalletDto, type StockLineDto } from '@warehoused/contracts';
 import { DeviceClient } from './client.js';
-import { fastForward } from './lockstep.js';
+import { DT, fastForward } from './lockstep.js';
+import { footprint, overlap } from './footprint.js';
 import { World } from './world.js';
 
 const base = process.env.API_URL ?? 'http://127.0.0.1:4000';
@@ -77,9 +78,25 @@ for (const f of (await client.bootstrap()).tasks) sites.set(f.id, f);
 const carryOut = world.apply.bind(world);
 world.apply = (c) => { if (c.body.type === 'forklift.task') sites.set(c.body.task.id, c.body.task); carryOut(c); };
 
+/** Seconds during which two vehicles stood in each other, per pair of kinds, by depth. Slight touches do not count. */
+const touching = new Map<string, number>(), TOUCH = 0.25;
+let working = 0;
+const lookForOverlaps = () => {
+  const all = [...world.forklifts.values()];
+  for (const [i, a] of all.entries()) {
+    if (a.speed > 0) working += DT;
+    for (const b of all.slice(i + 1)) {
+      if (a.siteId !== b.siteId || (!a.speed && !b.speed) || overlap(a.pose, footprint(a.kind, !!a.carrying), b.pose, footprint(b.kind, !!b.carrying)) < TOUCH) continue;
+      const pair = [a.kind, b.kind].sort().join('+');
+      touching.set(pair, (touching.get(pair) ?? 0) + DT);
+    }
+  }
+};
+
 const started = Date.now();
 let nextCheck = 60, nextIncident = 120, incidents = 0;
 await fastForward(world, client, (hours * 3600) / CLOCK_SCALE, async (t) => {
+  lookForOverlaps();
   if (t >= nextIncident) { nextIncident += 3600 / CLOCK_SCALE; await goWrong(incidents++); }
   if (t < nextCheck) return;
   nextCheck += 60;
@@ -88,8 +105,19 @@ await fastForward(world, client, (hours * 3600) / CLOCK_SCALE, async (t) => {
     // Preparing includes picking the goods inside, which takes its turn behind other orders.
     if (truck.inPhase > (truck.phase === 'preparing' ? 900 : 600)) problems.push(`${truck.id} has been ${truck.phase} for ${Math.round(truck.inPhase)} s`);
   }
-  for (const f of world.forklifts.values()) if (f.state === 'working' && f.inState > 240) problems.push(`${f.id} has worked on one pallet for ${Math.round(f.inState)} s`);
+  for (const f of world.forklifts.values()) if (f.state === 'working' && f.inState > 240) {
+    problems.push(`${f.id} has worked on one pallet for ${Math.round(f.inState)} s`);
+    console.error(`At ${Math.round(t)} s ${f.id} is stuck. Around it:\n  ${[...world.forklifts.values()].filter((o) => o.siteId === f.siteId).map((o) => o.describe()).join('\n  ')}`);
+  }
   const state = await client.bootstrap();
+  for (const truck of world.trucks.values()) {
+    const siteId = truck.order?.originSiteId;
+    if (truck.phase !== 'preparing' || truck.inPhase < 700 || !siteId) continue;
+    const open = state.tasks.filter((x) => x.siteId === siteId), lanes = (await read<InteriorDto>(`sites/${siteId}/interior`)).places.filter((p) => p.id.includes('-L')), count = (kind: string, status: string) => open.filter((x) => x.kind === kind && x.status === status).length;
+    console.error(`At ${Math.round(t)} s ${truck.id} has waited ${Math.round(truck.inPhase)} s for ${truck.order!.shipmentId} at ${siteId}. Lanes free ${lanes.filter((p) => p.status === 'free').length} of ${lanes.length}. Waiting/active: ${['pick', 'case', 'putaway', 'replenish', 'quarantine', 'check', 'count', 'load', 'unload'].map((k) => `${k} ${count(k, 'pending')}/${count(k, 'assigned')}`).join(', ')}
+  ${open.filter((x) => x.shipmentId === truck.order!.shipmentId).map((x) => `${x.kind} ${x.status} ${x.forkliftId ?? ''} ${JSON.stringify(x.from)}`).join('\n  ')}
+  ${[...world.forklifts.values()].filter((o) => o.siteId === siteId && o.kind !== 'forklift').map((o) => o.describe()).join('\n  ')}`);
+  }
   const taken = state.visits.filter((v) => v.state === 'assigned' || v.state === 'docked').map((v) => v.dockId);
   if (new Set(taken).size !== taken.length) problems.push('Two trucks share a dock');
   for (const v of state.visits) if (v.done > v.total) problems.push(`${v.truckId} handled ${v.done} of ${v.total} pallets`);
@@ -135,7 +163,7 @@ for (const c of counts) if (['counting', 'recount'].includes(c.status) && world.
 const outcomes = Object.fromEntries([...new Set(counts.map((c) => c.outcome ?? c.status))].map((o) => [o, counts.filter((c) => (c.outcome ?? c.status) === o).length]));
 const took = (Date.now() - started) / 1000;
 console.log(JSON.stringify({
-  hours, orders, events, palletsMoved: scans, movements, work: Object.fromEntries(work), kinds: Object.fromEntries([...new Set(history.map((m) => m.kind))].map((k) => [k, history.filter((m) => m.kind === k).length])), expiryChecked: dated.length, latestCounts: outcomes, inQuarantine: held, truckVisits: stays.length, averageDockSeconds: Math.round(stays.reduce((a, b) => a + b, 0) / Math.max(1, stays.length)),
+  hours, orders, events, palletsMoved: scans, movements, work: Object.fromEntries(work), kinds: Object.fromEntries([...new Set(history.map((m) => m.kind))].map((k) => [k, history.filter((m) => m.kind === k).length])), expiryChecked: dated.length, overlapSeconds: Object.fromEntries([...touching].map(([k, v]) => [k, Math.round(v)])), overlapSharePct: Math.round(([...touching.values()].reduce((a, b) => a + b, 0) / Math.max(1, working)) * 1000) / 10, forcedTrips: [...world.forklifts.values()].reduce((n, f) => n + f.forced, 0), latestCounts: outcomes, inQuarantine: held, truckVisits: stays.length, averageDockSeconds: Math.round(stays.reduce((a, b) => a + b, 0) / Math.max(1, stays.length)),
   timesFasterThanMotion: Math.round(((hours * 3600) / CLOCK_SCALE / took) * 10) / 10, longestPhaseSeconds: Math.round(worstWait), tookSeconds: Math.round(took), problems: [...new Set(problems)].slice(0, 20),
 }, null, 2));
 process.exit(problems.length ? 1 : 0);
