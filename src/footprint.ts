@@ -3,10 +3,11 @@ import type { EquipmentKind, Pose } from '@warehoused/contracts';
 /** The floor a vehicle covers, in its own frame: half width, and how far it goes back and forward. */
 export interface Footprint { half: number; back: number; front: number }
 const BODY: Record<EquipmentKind, Footprint> = {
-  forklift: { half: 0.75, back: 1.55, front: 2.45 }, reach: { half: 0.75, back: 1.8, front: 2.4 }, picker: { half: 0.72, back: 1.95, front: 2.3 }, checker: { half: 0.4, back: 0.3, front: 0.5 }, jack: { half: 0.45, back: 1.25, front: 1.9 },
+  reach: { half: 0.75, back: 1.8, front: 2.4 }, picker: { half: 0.72, back: 1.95, front: 2.3 }, checker: { half: 0.4, back: 0.3, front: 0.5 }, jack: { half: 0.45, back: 1.25, front: 1.9 }, dock: { half: 0.45, back: 1.1, front: 1.9 },
+  triple: { half: 0.45, back: 1.25, front: 5.7 }, packer: { half: 0.4, back: 0.3, front: 0.5 }, supervisor: { half: 0.4, back: 0.3, front: 0.5 },
 };
 /** With a pallet on the forks a vehicle is wider and longer. */
-export const footprint = (kind: EquipmentKind, loaded: boolean): Footprint => (loaded && kind !== 'checker' ? { half: 0.9, back: BODY[kind].back, front: kind === 'picker' ? 2.4 : kind === 'jack' ? 2.05 : 2.95 } : BODY[kind]);
+export const footprint = (kind: EquipmentKind, loaded: boolean): Footprint => (loaded && kind !== 'checker' && kind !== 'packer' && kind !== 'supervisor' ? { half: 0.9, back: BODY[kind].back, front: kind === 'picker' ? 2.4 : kind === 'jack' || kind === 'dock' ? 2.05 : kind === 'triple' ? 5.85 : 2.95 } : BODY[kind]);
 
 /** How deep two vehicles are in each other, in metres. Zero or less means they are apart. Runs millions of times, so it creates nothing. */
 export function overlap(a: Pose, fa: Footprint, b: Pose, fb: Footprint, margin = 0): number {

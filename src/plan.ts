@@ -14,11 +14,11 @@ export interface Frame { pose: Pose; lift: number; reach: number; speed: number;
 export interface Trip { frames: Frame[]; marks: { frame: number; step: number; run: () => void }[] }
 
 export const TICK = 0.1;
-const SPEED: Record<EquipmentKind, number> = { forklift: 4.4, reach: 5.4, checker: 2.4, picker: 4.6, jack: 3.8 };
+const SPEED: Record<EquipmentKind, number> = { reach: 5.4, triple: 4.2, jack: 4.2, dock: 3.6, picker: 4.6, checker: 2.4, packer: 2.2, supervisor: 2.2 };
 const REVERSE = 3.4, TURN = 3.6, LIFT = 2.4, REACH = 2.6;
 /** Room kept between vehicles. */
 const CLEAR = 0.06;
-const FAR = 6.5;
+const FAR = 9;
 
 const toward = (value: number, target: number, rate: number) => (Math.abs(target - value) <= rate * TICK ? target : value + Math.sign(target - value) * rate * TICK);
 
